@@ -1,0 +1,64 @@
+#version 420 core
+#extension GL_ARB_explicit_uniform_location : require
+#extension GL_ARB_compute_shader : require
+#extension GL_ARB_shader_storage_buffer_object : require
+#extension GL_ARB_shading_language_420pack : require
+layout(local_size_x=16,local_size_y=16) in;
+layout(std430,binding=1) readonly buffer Atlas { uint cells[]; };
+layout(std430,binding=2) readonly buffer Coverage { uint sky[]; };
+layout(std430,binding=3) buffer Commands { uvec4 draw[4]; };
+layout(std430,binding=4) writeonly buffer Mesh { ivec4 boxes[]; };
+layout(location=0) uniform mat4 vp;
+layout(location=4) uniform vec3 eye; // relative to atlas origin
+layout(location=5) uniform ivec2 screen;
+layout(location=6) uniform ivec2 limits;
+const int offset[4] = int[4](0,4194304,5242880,5505024);
+shared uint row[256];
+
+// Conservative bounds for the top and vertical skirts. Leave near-plane
+// intersections to the rasterizer, and large rectangles to the final depth test.
+bool visible(vec3 center, vec3 radius) {
+    vec4 clip = vp * vec4(center,1);
+    vec4 extent = abs(vp[0])*radius.x + abs(vp[1])*radius.y + abs(vp[2])*radius.z;
+    if (clip.w + extent.w <= 0.0 || any(greaterThan(abs(clip.xy)-extent.xy, vec2(clip.w+extent.w)))) return false;
+    if (clip.w <= extent.w) return true;
+    vec2 lo = clip.xy - extent.xy, hi = clip.xy + extent.xy;
+    lo = min(lo/(clip.w-extent.w),lo/(clip.w+extent.w));
+    hi = max(hi/(clip.w-extent.w),hi/(clip.w+extent.w));
+    ivec2 a = clamp(ivec2((lo*0.5+0.5)*screen)-2,ivec2(0),screen-1)/16;
+    ivec2 b = clamp(ivec2((hi*0.5+0.5)*screen)+2,ivec2(0),screen-1)/16;
+    if (any(greaterThan(b-a,ivec2(7)))) return true;
+    for (int y=a.y; y<=b.y; y++)
+    for (int x=a.x; x<=b.x; x++) {
+        uint bits = sky[(y/4)*((screen.x+63)/64)+x/4];
+        if ((bits & (1u << ((y&3)*4+(x&3)))) != 0u) return true;
+    }
+    return false;
+}
+
+void main() {
+    int level = int(gl_WorkGroupID.z);
+    int scale = 4<<level, width = 2048>>level;
+    // A common 32-block origin makes every boundary line up across levels.
+    ivec2 anchor = ivec2(floor(eye.xz/32.0))*32;
+    ivec2 rel = (ivec2(gl_GlobalInvocationID.xy)-128)*scale;
+    ivec2 p = (anchor+rel)/scale;
+    int band = max(abs(rel.x+scale/2), abs(rel.y+scale/2));
+    float distanceXZ = length(vec2(anchor+rel) + float(scale)*0.5 - eye.xz);
+    uint v = 0u;
+    if ((level == 0 || band >= (256<<level)) && distanceXZ >= float(limits.x) - 2.0*scale
+        && distanceXZ < float(limits.y) && all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,ivec2(width))))
+        v = cells[offset[level]+p.y*width+p.x];
+    int i = int(gl_LocalInvocationIndex);
+    row[i] = v;
+    barrier();
+    // Greedy runs of equal height and color. Never merge across an unknown cell.
+    if (v == 0u || ((i&15) != 0 && row[i-1] == v)) return;
+    int run = 1;
+    while ((i&15)+run < 16 && row[i+run] == v) ++run;
+    vec3 extent = vec3(scale*run, 2*scale, scale);
+    vec3 origin = vec3(p.x*scale, int(v>>16)-1024, p.y*scale);
+    if (!visible(origin-eye+extent*vec3(0.5,-0.5,0.5), extent*0.5)) return;
+    uint slot = atomicAdd(draw[level].y,1u);
+    boxes[level*65536+int(slot)] = ivec4(p*scale, int(v), (run<<8)|scale);
+}

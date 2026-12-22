@@ -63,6 +63,13 @@ float AU_GTAOVisibilityBent(sampler2D depthTex, vec2 uv, vec3 posVS, vec3 normal
     float falloffAdd = (AU_GTAO_RADIUS - falloffRange) / falloffRange + 1.0;
     vec3 viewVec = normalize(-posVS);
     float minStep = 1.3 / radiusPixels;
+    int steps = AU_GTAO_STEPS;
+#if AU_FAST_SAMPLING && AU_TAA
+    steps = min(steps, max(3, int(ceil(radiusPixels * 0.5))));
+#endif
+#if AU_DISTANCE_SHADING
+    steps = min(steps, max(2, int(ceil(float(AU_GTAO_STEPS) * (1.0 - 0.75 * smoothstep(64.0, 256.0, length(posVS)))))));
+#endif
     float visibility = 0.0;
     vec3 bent = vec3(0.0);
     for (int slice = 0; slice < AU_GTAO_SLICES; slice++) {
@@ -79,8 +86,8 @@ float AU_GTAOVisibilityBent(sampler2D depthTex, vec2 uv, vec3 posVS, vec3 normal
         // Without occluders the horizons lie on the surface's own plane.
         float lowCos0 = cos(n + halfPi), lowCos1 = cos(n - halfPi);
         float horizonCos0 = lowCos0, horizonCos1 = lowCos1;
-        for (int step = 0; step < AU_GTAO_STEPS; step++) {
-            float s = (float(step) + fract(noise.y + float(slice) * 0.618034)) / float(AU_GTAO_STEPS);
+        for (int step = 0; step < steps; step++) {
+            float s = (float(step) + fract(noise.y + float(slice) * 0.618034)) / float(steps);
             s = s * s + minStep;   // denser close to the pixel, never the pixel itself
             vec2 offset = omega * (s * radiusPixels) / viewport;
             for (int side = 0; side < 2; side++) {

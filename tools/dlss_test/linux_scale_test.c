@@ -39,12 +39,21 @@ int main(int argc, char **argv)
     assert(linux_render_width == physical_w);
     menu_load();
     int dlss_option = 0, scale_option = 0;
+    int fg = 0, info = 0, lights = 0, sampling = 0;
     for (int n = 0; n < g_nMo; n++) {
         if (!strcmp(g_mo[n].define, "AU_DLSS")) dlss_option++;
         if (!strcmp(g_mo[n].define, "AU_RENDER_SCALE")) scale_option++;
-        assert(strcmp(g_mo[n].define, "AU_DLSS_FRAMEGEN"));
-        assert(strcmp(g_mo[n].define, "!DLSS_FG_INFO"));
+        fg += !strcmp(g_mo[n].define, "AU_DLSS_FRAMEGEN");
+        info += !strcmp(g_mo[n].define, "!DLSS_FG_INFO");
+        lights += !strcmp(g_mo[n].define, "AU_FAST_LIGHTS");
+        sampling += !strcmp(g_mo[n].define, "AU_FAST_SAMPLING");
     }
+    assert(lights == 1 && sampling == 1);
+#if AU_HAS_FRAMEGEN
+    assert(fg == 1 && info == 1);
+#else
+    assert(!fg && !info);
+#endif
     assert(dlss_option == 1 && scale_option == 1);
     Str source = {0}; g_dlssState = -1;
     expand(&source, "#include \"AU_Settings.glsl\"\n", 0);
@@ -52,7 +61,39 @@ int main(int argc, char **argv)
     source = (Str){0}; g_dlssState = 1;
     expand(&source, "#include \"AU_Settings.glsl\"\n", 0);
     assert(!strstr(source.p, "#undef AU_DLSS\n#define AU_DLSS 0"));
-    assert(strstr(source.p, "#undef AU_DLSS_FRAMEGEN\n#define AU_DLSS_FRAMEGEN 0")); free(source.p);
+#if AU_HAS_FRAMEGEN
+    assert(!strstr(source.p, "#undef AU_DLSS_FRAMEGEN"));
+    menu_profile_set("AU_DISTANCE_SHADING", 1);
+#if AU_HAS_HORIZONS
+    menu_profile_set("AU_HORIZONS", 3);
+    menu_profile_set("AU_HORIZON_NEAR", 160);
+#endif
+    menu_profile_set("AU_FAST_LIGHTS", 1);
+    menu_profile_set("AU_FAST_SAMPLING", 1);
+    menu_profile_set("AU_DLSS_FRAMEGEN", 2);
+    for (int profile = AU_OLD_DEFAULT_PROFILE; profile < AU_BUILTIN_PROFILES; profile++) {
+        if (profile == -1) continue;
+        assert(menu_profile_find(profile));
+        g_menuProfileChoice = profile;
+        menu_profile_apply();
+        char *settings = read_file(MENU_SETTINGS, NULL);
+        assert(settings);
+        assert(settings_num(settings, "AU_DISTANCE_SHADING", -1) == 1);
+#if AU_HAS_HORIZONS
+        assert(settings_num(settings, "AU_HORIZONS", -1) == 3);
+        assert(settings_num(settings, "AU_HORIZON_NEAR", -1) == 160);
+#endif
+        assert(settings_num(settings, "AU_FAST_LIGHTS", -1) == 1);
+        assert(settings_num(settings, "AU_FAST_SAMPLING", -1) == 1);
+        assert(settings_num(settings, "AU_DLSS_FRAMEGEN", -1) == 2);
+        assert(settings_num(settings, "AU_PRESET", -1) == (profile >= 6 ? 1 : 2));
+        free(settings);
+    }
+    puts("PASS: 3x Frame Generation and both optimization switches survive profile changes");
+#else
+    assert(strstr(source.p, "#undef AU_DLSS_FRAMEGEN\n#define AU_DLSS_FRAMEGEN 0"));
+#endif
+    free(source.p);
     puts("PASS: Linux DLSS menu visibility and temporal-AA fallback shader override");
     window = NULL; count = event_count; linux_render_scale_sync(); assert(event_count == count);
     puts("PASS: Linux DLSS render scale, physical output size, resize, other windows and fallback");

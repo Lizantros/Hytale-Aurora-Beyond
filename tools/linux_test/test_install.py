@@ -31,6 +31,26 @@ class LinuxInstallTests(unittest.TestCase):
         merged_no_dlss = linux_hook.merge_settings(defaults, previous, dlss_supported=False)
         self.assertIn("AU_DLSS_FRAMEGEN 0", merged_no_dlss)
 
+    def test_optimized_upgrade_keeps_framegen_independent_of_upscaling(self):
+        defaults = (Path(__file__).resolve().parents[2] / "shaderpack/include/AU_Settings.glsl").read_text()
+        for mode in (0, 1, 2, 3, 5):
+            for dlss in (0, 1):
+                previous = f"#define AU_DLSS_FRAMEGEN {mode}\n#define AU_DLSS {dlss}\n#define AU_FAST_LIGHTS 0\n"
+                merged = linux_hook.merge_settings(defaults, previous, True, optimized=True)
+                for name, value in (("DLSS_FRAMEGEN", mode), ("DLSS", dlss), ("FAST_LIGHTS", 1), ("FAST_SAMPLING", 1)):
+                    self.assertRegex(merged, rf"(?m)^#define AU_{name} {value}\b")
+                self.assertEqual(linux_hook.merge_settings(defaults, merged, True), merged)
+
+    def test_horizons_upgrade_is_opt_in_and_preserves_explicit_slots(self):
+        defaults = (Path(__file__).resolve().parents[2] / "shaderpack/include/AU_Settings.glsl").read_text()
+        old = "#define AU_DLSS_FRAMEGEN 2\n#define AU_DLSS 1\n"
+        self.assertIn("#define AU_HORIZONS 0", linux_hook.merge_settings(defaults, old, True))
+        for previous, expected in (("", 1), ("#define AU_HORIZONS 4\n", 4)):
+            merged = linux_hook.merge_settings(defaults, old + previous, True, optimized=True, horizons=True)
+            for name, value in (("HORIZONS", expected), ("DISTANCE_SHADING", 1), ("DLSS_FRAMEGEN", 2),
+                                ("DLSS", 1), ("FAST_LIGHTS", 1), ("FAST_SAMPLING", 1)):
+                self.assertRegex(merged, rf"(?m)^#define AU_{name} {value}\b")
+
     def test_legacy_zeroed_dlss_settings_are_migrated(self):
         defaults = (Path(__file__).resolve().parents[2] / "shaderpack/include/AU_Settings.glsl").read_text()
         legacy = re.sub(r"(?m)^(#define\s+AU_DLSS\w*\s+)[-+]?\d+(?:\.\d+)?", r"\g<1>0", defaults)

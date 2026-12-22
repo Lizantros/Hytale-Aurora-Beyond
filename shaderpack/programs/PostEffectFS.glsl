@@ -28,6 +28,7 @@ uniform sampler2D uHookDepth;   // DeferredFS linear depth (0..1 of the far plan
 #if AU_DLSS || AU_DLSS_FRAMEGEN
 #include "Reconstruction_inc.glsl"
 #include "AU_Temporal.glsl"
+#include "AU_Horizons.glsl"
 // DLSS inputs: textures shared with the hook's Vulkan device (hook/aud_dlss.c). The hook
 // upscales them with DLSS in place of Hytale's final scale-to-window draw.
 layout(rgba16f) uniform writeonly image2D auDlssColor;
@@ -499,9 +500,14 @@ void main()
         // The finished frame, its depth and the camera motion (where each pixel's surface was
         // last frame, in pixels; the first-person hand moves with the camera).
         float lin = min(texture(uHookDepth, fragTexCoords).r, 1.0);
-        vec3 posVS = AU_ViewPosition(fragTexCoords, lin * FarClip);
-        vec4 previousClip = ReprojectionMatrix * vec4(posVS, lin >= 1.0 ? 0.0 : 1.0);
-        vec4 currentClip = ProjectionMatrix * vec4(posVS, lin >= 1.0 ? 0.0 : 1.0);
+        float distantDepth = 0.0;
+#if AU_HORIZONS
+        if (lin >= 1.0) distantDepth = AU_DistantSurface(fragTexCoords).a;
+#endif
+        float positionW = lin >= 1.0 && distantDepth <= 0.0 ? 0.0 : 1.0;
+        vec3 posVS = AU_ViewPosition(fragTexCoords, distantDepth > 0.0 ? distantDepth : lin * FarClip);
+        vec4 previousClip = ReprojectionMatrix * vec4(posVS, positionW);
+        vec4 currentClip = ProjectionMatrix * vec4(posVS, positionW);
         vec2 motion = vec2(0.0);
         if (lin * FarClip >= AU_NEAR_IGNORE && uHookHistoryValid != 0 && previousClip.w > 0.00001 && currentClip.w > 0.00001)
             motion = (previousClip.xy / previousClip.w - currentClip.xy / currentClip.w) * 0.5 * vec2(inputSize);
@@ -510,7 +516,7 @@ void main()
 #else
         imageStore(auDlssColor, pix, vec4(outColor.rgb, 1.0));
 #endif
-        float viewDepth = max(lin * FarClip, NearClip);
+        float viewDepth = distantDepth > 0.0 ? distantDepth : max(lin * FarClip, NearClip);
         float dlssDepth = lin >= 1.0 ? 1.0 : clamp(GetDepthHWFromLinearDepth(viewDepth, ProjectionMatrix), 0.0, 1.0);
 #if AU_DLSS
         if (uHookDlssRR == 1) dlssDepth = viewDepth;

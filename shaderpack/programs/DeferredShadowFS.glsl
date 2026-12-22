@@ -62,10 +62,18 @@ float ContactShadow(vec3 pos, vec3 normalWS, vec3 planeN, vec3 toSun, float dith
     float maxDist = AU_CONTACT_SHADOW_LENGTH * (1.0 + lView * 0.03) + max(lView - 48.0, 0.0) * 0.06;
     const int steps = AU_CONTACT_SHADOW_STEPS;
     vec3 start = pos + normalWS * (0.02 + lView * 0.0015) + toSun * 0.02;
+#if AU_FAST_SAMPLING
+    vec4 clipStart = ViewProjectionMatrix * vec4(start, 1.0);
+    vec4 clipDir = ViewProjectionMatrix * vec4(toSun, 0.0);
+#endif
     for (int i = 0; i < steps; i++) {
         float t = maxDist * pow((float(i) + dither) / float(steps), 1.4);
         vec3 p = start + toSun * t;
+#if AU_FAST_SAMPLING
+        vec4 clip = clipStart + t * clipDir;
+#else
         vec4 clip = ViewProjectionMatrix * vec4(p, 1.0);
+#endif
         vec3 ndc = clip.xyz / clip.w;
         vec2 uv = ndc.xy * 0.5 + 0.5;
         if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
@@ -159,6 +167,12 @@ void main()
 #endif
     if (cascade >= 0) {
 
+#if USE_CLEAN_BACKFACES && AU_FAST_SAMPLING
+    backLit = useCleanShadowBackfaces && dot(normalWS, lightDir) >= 0.0;
+    if (backLit) visibility = 0.0;
+    else
+#endif
+    {
     vec3 uvw = positionLS.xyz * 0.5 + 0.5;
     const float cascadeScale = 1.0 / float(CASCADE_COUNT);
     uvw.x = uvw.x * cascadeScale + cascadeScale * float(cascade);
@@ -208,14 +222,24 @@ void main()
 #endif
     visibility = 0.0;
     if (blockerFrac < 0.95) {
-        for (int i = 0; i < AU_SHADOW_SAMPLES; i++) {
-            float r = sqrt((float(i) + 0.5) / float(AU_SHADOW_SAMPLES));
+        int taps = AU_SHADOW_SAMPLES;
+#if AU_FAST_SAMPLING && AU_TAA
+        // Mixed blockers mark a potential silhouette. Keep its full disk.
+        if (blockerFrac == 0.0 && (cascade > 0 || max(filterRadius.x, filterRadius.y) <= 1.0))
+            taps = min(taps, 16);
+#endif
+#if AU_DISTANCE_SHADING
+        float reduction = blockerFrac > 0.0 ? 0.5 : 0.83;
+        taps = min(taps, max(4, int(ceil(float(AU_SHADOW_SAMPLES) * (1.0 - reduction * smoothstep(64.0, 256.0, lView))))));
+#endif
+        for (int i = 0; i < taps; i++) {
+            float r = sqrt((float(i) + 0.5) / float(taps));
             float a = float(i) * 2.39996323 + rot;
             vec2 o = vec2(cos(a), sin(a)) * r * filterRadius * texel;
             vec2 suv = vec2(clamp(uvw.x + o.x, cascadeMinX, cascadeMaxX), uvw.y + o.y);
             visibility += texture(uShadowMap, vec3(suv, uvw.z - 0.0001));
         }
-        visibility /= float(AU_SHADOW_SAMPLES);
+        visibility /= float(taps);
     }
     // Nearly every blocker-search sample occluded: the point is deep in shadow. A wide penumbra
     // (from a far blocker) would otherwise smear a one-texel corner leak into a lit band.
@@ -237,6 +261,8 @@ void main()
         visibility *= smoothstep(0.1, 0.16, -dot(faceN, lightDir));
     }
 #endif
+
+    } // Preserve border fade and far shadows even on backfaces.
 
     // Fade out at the edge of the last cascade - only out where the shadow range ends; nearby
     // points can land in the last cascade too, and fading them lit drew moving light strips.

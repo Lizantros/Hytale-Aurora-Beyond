@@ -36,6 +36,12 @@ read -r -a cairo_cflags <<< "$(pkg-config --cflags cairo)"
 read -r -a cairo_libs <<< "$(pkg-config --libs cairo)"
 common=(-std=gnu11 -O2 -fPIC -shared -Wl,-z,defs -Wl,-Bsymbolic-functions
     -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-missing-field-initializers)
+if printf '#include <GL/glcorearb.h>\n' | "${CC:-cc}" -E -x c - >/dev/null 2>&1; then
+    common+=(-DAU_HAS_HORIZONS=1 "$root/hook/horizons.c")
+    echo 'Building optional OpenGL 4.5 Horizons terrain support.'
+else
+    echo 'Horizons disabled (install OpenGL development headers to enable).'
+fi
 dlss=()
 sdk=${DLSS_SDK_DIR:-"$root/third_party/DLSS"}
 vulkan=${VULKAN_HEADERS_DIR:-"$root/third_party/vulkan"}

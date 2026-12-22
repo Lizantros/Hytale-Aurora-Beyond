@@ -1,3 +1,13 @@
+#if AU_HORIZONS && DEFERRED && !ALPHA_BLEND && !USE_SCENE_DATA_OVERRIDE && !ANIMATED
+    // Use block IDs, not wind-displaced vertices. Atomics choose the highest
+    // observed top per 4x4 column independently of the chunk submission order.
+    if (uHookCapture != 0 && normal.y > 0.85) {
+        ivec3 block = ivec3(floor(uModelMatrix[3].xyz + CameraPosition + 0.5))
+            + ivec3(vertDoubleSidedAndBlockId & 31, (vertDoubleSidedAndBlockId >> 5) & 31,
+                    (vertDoubleSidedAndBlockId >> 10) & 31);
+        AU_RecordColumn(block, fragTexCoords, fragAtlasPages.x, tintColor);
+    }
+#endif
 #if AU_VOXEL_WORLD && !ALPHA_BLEND && !USE_SCENE_DATA_OVERRIDE
     auEmitterPositionWS = positionWS.xyz;
     // Aurora Shaders: record this block in the path tracer's voxel grid (AU_Voxel.glsl).

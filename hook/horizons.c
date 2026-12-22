@@ -1,0 +1,533 @@
+// Optional Linux terrain path with OpenGL 4.1 extensions. GL entry points come from the game's
+// current context, never from a second device or a linked GL implementation.
+#include <GL/glcorearb.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <pthread.h>
+#include <unistd.h>
+#include "horizons.h"
+
+__attribute__((used)) static const char marker[] = "AURORA_HORIZONS_V1";
+
+enum { BASE = 2048 * 2048, WORDS = BASE + BASE / 4 + BASE / 16 + BASE / 64, BYTES = BASE * 4 };
+enum { OBS, ATLAS, COVERAGE, COMMANDS, MESH, SNAPSHOT, NBUF };
+static struct {
+    int legacyGLSL, slot, available, loaded, x, z, width, height, lastCapture, lastSave, lastRender;
+    GLuint buf[NBUF], capture, vao, fbo, color, depth;
+    GLuint reduce, coverage, mesh, terrain;
+    void *mapped;
+    GLsync pending;
+    char directory[4096], path[4200];
+    void (*log)(const char *, ...);
+    char *(*read)(const char *, size_t *);
+} hz;
+
+#define HZ_FUNCTIONS(X)                                                                                           \
+    X(glAttachShader, PFNGLATTACHSHADERPROC)                                                                      \
+    X(glBindBuffer, PFNGLBINDBUFFERPROC)                                                                          \
+    X(glBindBufferBase, PFNGLBINDBUFFERBASEPROC)                                                                  \
+    X(glBindBufferRange, PFNGLBINDBUFFERRANGEPROC)                                                                \
+    X(glBindFramebuffer, PFNGLBINDFRAMEBUFFERPROC)                                                                \
+    X(glBindImageTexture, PFNGLBINDIMAGETEXTUREPROC)                                                              \
+    X(glBindVertexArray, PFNGLBINDVERTEXARRAYPROC)                                                                \
+    X(glCheckNamedFramebufferStatus, PFNGLCHECKNAMEDFRAMEBUFFERSTATUSPROC)                                        \
+    X(glClearBufferfv, PFNGLCLEARBUFFERFVPROC)                                                                    \
+    X(glClearNamedBufferData, PFNGLCLEARNAMEDBUFFERDATAPROC)                                                      \
+    X(glClientWaitSync, PFNGLCLIENTWAITSYNCPROC)                                                                  \
+    X(glColorMaski, PFNGLCOLORMASKIPROC)                                                                          \
+    X(glCompileShader, PFNGLCOMPILESHADERPROC)                                                                    \
+    X(glCopyNamedBufferSubData, PFNGLCOPYNAMEDBUFFERSUBDATAPROC)                                                  \
+    X(glCreateBuffers, PFNGLCREATEBUFFERSPROC)                                                                    \
+    X(glCreateFramebuffers, PFNGLCREATEFRAMEBUFFERSPROC)                                                          \
+    X(glCreateProgram, PFNGLCREATEPROGRAMPROC)                                                                    \
+    X(glCreateShader, PFNGLCREATESHADERPROC)                                                                      \
+    X(glCreateTextures, PFNGLCREATETEXTURESPROC)                                                                  \
+    X(glCreateVertexArrays, PFNGLCREATEVERTEXARRAYSPROC)                                                          \
+    X(glDeleteProgram, PFNGLDELETEPROGRAMPROC)                                                                    \
+    X(glDeleteShader, PFNGLDELETESHADERPROC)                                                                      \
+    X(glDeleteSync, PFNGLDELETESYNCPROC)                                                                          \
+    X(glDeleteTextures, PFNGLDELETETEXTURESPROC)                                                                  \
+    X(glDepthFunc, PFNGLDEPTHFUNCPROC)                                                                            \
+    X(glDepthMask, PFNGLDEPTHMASKPROC)                                                                            \
+    X(glDisable, PFNGLDISABLEPROC)                                                                                \
+    X(glDisablei, PFNGLDISABLEIPROC)                                                                              \
+    X(glDispatchCompute, PFNGLDISPATCHCOMPUTEPROC)                                                                \
+    X(glEnable, PFNGLENABLEPROC)                                                                                  \
+    X(glEnableVertexArrayAttrib, PFNGLENABLEVERTEXARRAYATTRIBPROC)                                                \
+    X(glEnablei, PFNGLENABLEIPROC)                                                                                \
+    X(glFenceSync, PFNGLFENCESYNCPROC)                                                                            \
+    X(glGetBooleani_v, PFNGLGETBOOLEANI_VPROC)                                                                    \
+    X(glGetBooleanv, PFNGLGETBOOLEANVPROC)                                                                        \
+    X(glGetInteger64i_v, PFNGLGETINTEGER64I_VPROC)                                                                \
+    X(glGetIntegeri_v, PFNGLGETINTEGERI_VPROC)                                                                    \
+    X(glGetIntegerv, PFNGLGETINTEGERVPROC)                                                                        \
+    X(glGetNamedBufferParameteriv, PFNGLGETNAMEDBUFFERPARAMETERIVPROC)                                            \
+    X(glGetProgramInfoLog, PFNGLGETPROGRAMINFOLOGPROC)                                                            \
+    X(glGetProgramiv, PFNGLGETPROGRAMIVPROC)                                                                      \
+    X(glGetShaderInfoLog, PFNGLGETSHADERINFOLOGPROC)                                                              \
+    X(glGetShaderiv, PFNGLGETSHADERIVPROC)                                                                        \
+    X(glGetTextureLevelParameteriv, PFNGLGETTEXTURELEVELPARAMETERIVPROC)                                          \
+    X(glGetUniformLocation, PFNGLGETUNIFORMLOCATIONPROC)                                                          \
+    X(glIsEnabled, PFNGLISENABLEDPROC)                                                                            \
+    X(glIsEnabledi, PFNGLISENABLEDIPROC)                                                                          \
+    X(glLinkProgram, PFNGLLINKPROGRAMPROC)                                                                        \
+    X(glMapNamedBufferRange, PFNGLMAPNAMEDBUFFERRANGEPROC)                                                        \
+    X(glMemoryBarrier, PFNGLMEMORYBARRIERPROC)                                                                    \
+    X(glMultiDrawArraysIndirect, PFNGLMULTIDRAWARRAYSINDIRECTPROC)                                                \
+    X(glNamedBufferStorage, PFNGLNAMEDBUFFERSTORAGEPROC)                                                          \
+    X(glNamedBufferSubData, PFNGLNAMEDBUFFERSUBDATAPROC)                                                          \
+    X(glNamedFramebufferTexture, PFNGLNAMEDFRAMEBUFFERTEXTUREPROC)                                                \
+    X(glProgramUniform1i, PFNGLPROGRAMUNIFORM1IPROC)                                                              \
+    X(glProgramUniform2i, PFNGLPROGRAMUNIFORM2IPROC)                                                              \
+    X(glShaderSource, PFNGLSHADERSOURCEPROC)                                                                      \
+    X(glTextureBuffer, PFNGLTEXTUREBUFFERPROC)                                                                    \
+    X(glTextureStorage2D, PFNGLTEXTURESTORAGE2DPROC)                                                              \
+    X(glUniform1i, PFNGLUNIFORM1IPROC)                                                                            \
+    X(glUniform2i, PFNGLUNIFORM2IPROC)                                                                            \
+    X(glUniform3f, PFNGLUNIFORM3FPROC)                                                                            \
+    X(glUniformMatrix4fv, PFNGLUNIFORMMATRIX4FVPROC)                                                              \
+    X(glUseProgram, PFNGLUSEPROGRAMPROC)                                                                          \
+    X(glVertexArrayAttribBinding, PFNGLVERTEXARRAYATTRIBBINDINGPROC)                                              \
+    X(glVertexArrayAttribIFormat, PFNGLVERTEXARRAYATTRIBIFORMATPROC)                                              \
+    X(glVertexArrayBindingDivisor, PFNGLVERTEXARRAYBINDINGDIVISORPROC)                                            \
+    X(glVertexArrayVertexBuffer, PFNGLVERTEXARRAYVERTEXBUFFERPROC)
+#define DECLARE(name, type) static type name;
+HZ_FUNCTIONS(DECLARE)
+#undef DECLARE
+static int load_gl(HzProc (*get)(const char *))
+{
+#define LOAD(name, type)                                                                                          \
+    if (!(name = (type)get(#name)))                                                                               \
+        return 0;
+    HZ_FUNCTIONS(LOAD)
+#undef LOAD
+    return 1;
+}
+
+static GLuint compile(GLenum type, const char *file)
+{
+    char *text = hz.read(file, NULL);
+    if (!text) {
+        hz.log("horizons: missing %s", file);
+        return 0;
+    }
+    // Standalone validators require 420 for compute. On the client’s 4.1
+    // context the ARB extensions provide the same instructions.
+    if (hz.legacyGLSL && !strncmp(text, "#version 420 core", 17))
+        text[10] = '1';
+    GLuint s = glCreateShader(type);
+    const char *source = text;
+    glShaderSource(s, 1, &source, NULL);
+    glCompileShader(s);
+    free(text);
+    GLint ok;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char error[1024] = {0};
+        glGetShaderInfoLog(s, sizeof error, NULL, error);
+        hz.log("horizons: %s: %s", file, error);
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+static GLuint program(const char *file, const char *fragment)
+{
+    GLuint a = compile(fragment ? GL_VERTEX_SHADER : GL_COMPUTE_SHADER, file);
+    if (!a)
+        return 0;
+    GLuint b = fragment ? compile(GL_FRAGMENT_SHADER, fragment) : 0;
+    if (fragment && !b) {
+        glDeleteShader(a);
+        return 0;
+    }
+    GLuint p = glCreateProgram();
+    glAttachShader(p, a);
+    glDeleteShader(a);
+    if (b) {
+        glAttachShader(p, b);
+        glDeleteShader(b);
+    }
+    glLinkProgram(p);
+    GLint ok;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char error[1024] = {0};
+        glGetProgramInfoLog(p, sizeof error, NULL, error);
+        hz.log("horizons: link %s: %s", file, error);
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+void hz_setup(HzProc (*get)(const char *), char *(*read)(const char *, size_t *), void (*log)(const char *, ...),
+              const char *directory)
+{
+    if (hz.available)
+        return;
+    hz.available = -1;
+    hz.log = log;
+    hz.read = read;
+    if (strlen(directory) >= sizeof hz.directory)
+        return;
+    strcpy(hz.directory, directory);
+    if (!load_gl(get)) {
+        log("horizons: GL 4.5 entry points unavailable");
+        return;
+    }
+    GLint major = 0, minor = 0, limit = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &limit);
+    // Hytale requests 4.1 even when the driver exposes modern features.
+    hz.legacyGLSL = major * 10 + minor < 42;
+    if (major * 10 + minor < 45) {
+        PFNGLGETSTRINGIPROC ext = (PFNGLGETSTRINGIPROC)get("glGetStringi");
+        const char *required[] = {"GL_ARB_direct_state_access",
+                                  "GL_ARB_buffer_storage",
+                                  "GL_ARB_compute_shader",
+                                  "GL_ARB_shader_storage_buffer_object",
+                                  "GL_ARB_multi_draw_indirect",
+                                  "GL_ARB_shader_image_load_store",
+                                  "GL_ARB_explicit_uniform_location",
+                                  "GL_ARB_shading_language_420pack",
+                                  "GL_ARB_base_instance",
+                                  "GL_ARB_clear_buffer_object"};
+        GLint count = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+        for (unsigned i = 0; i < sizeof required / sizeof required[0]; i++) {
+            int found = 0;
+            for (int k = 0; ext && k < count; k++) {
+                const char *name = (const char *)ext(GL_EXTENSIONS, k);
+                if (name && !strcmp(required[i], name)) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                log("horizons: missing %s", required[i]);
+                return;
+            }
+        }
+    }
+    if (limit < BASE) {
+        log("horizons: unsupported GL version or buffer size");
+        return;
+    }
+    hz.reduce = program("horizons/reduce.comp", NULL);
+    hz.coverage = program("horizons/coverage.comp", NULL);
+    hz.mesh = program("horizons/mesh.comp", NULL);
+    hz.terrain = program("horizons/terrain.vert", "horizons/terrain.frag");
+    if (!hz.reduce || !hz.coverage || !hz.mesh || !hz.terrain)
+        return;
+    glCreateBuffers(NBUF, hz.buf);
+    const int sizes[NBUF] = {BYTES, WORDS * 4, 128 * 128 * 4, 64, 4 * 65536 * 16, BYTES};
+    for (int i = 0; i < NBUF; i++) {
+        GLbitfield flags =
+            i == SNAPSHOT ? GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT : GL_DYNAMIC_STORAGE_BIT;
+        glNamedBufferStorage(hz.buf[i], sizes[i], NULL, flags);
+        GLint allocated = 0;
+        glGetNamedBufferParameteriv(hz.buf[i], GL_BUFFER_SIZE, &allocated);
+        if (allocated != sizes[i]) {
+            log("horizons: allocation failed");
+            return;
+        }
+    }
+    hz.mapped = glMapNamedBufferRange(hz.buf[SNAPSHOT], 0, BYTES,
+                                      GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+    if (!hz.mapped)
+        return;
+    glCreateTextures(GL_TEXTURE_BUFFER, 1, &hz.capture);
+    glTextureBuffer(hz.capture, GL_R32UI, hz.buf[OBS]);
+    glCreateVertexArrays(1, &hz.vao);
+    glVertexArrayVertexBuffer(hz.vao, 0, hz.buf[MESH], 0, 16);
+    glEnableVertexArrayAttrib(hz.vao, 0);
+    glVertexArrayAttribIFormat(hz.vao, 0, 4, GL_INT, 0);
+    glVertexArrayAttribBinding(hz.vao, 0, 0);
+    glVertexArrayBindingDivisor(hz.vao, 0, 1);
+    glCreateFramebuffers(1, &hz.fbo);
+    hz.available = 1;
+    log("horizons: GPU terrain pipeline ready");
+}
+
+typedef struct {
+    uint32_t magic, version;
+    int32_t x, z;
+    uint32_t data[BASE];
+} Snapshot;
+static pthread_t writer;
+static int writing;
+static Snapshot *save;
+static char savePath[4200];
+
+static void *write_snapshot(void *unused)
+{
+    (void)unused;
+    char temp[4220];
+    snprintf(temp, sizeof temp, "%s.XXXXXX", savePath);
+    int fd = mkstemp(temp);
+    if (fd >= 0) {
+        FILE *f = fdopen(fd, "wb");
+        if (f) {
+            int ok = fwrite(save, sizeof *save, 1, f) == 1;
+            if (fclose(f) == 0 && ok)
+                ok = rename(temp, savePath) == 0;
+            else
+                ok = 0;
+            if (!ok)
+                unlink(temp);
+        } else {
+            close(fd);
+            unlink(temp);
+        }
+    }
+    free(save);
+    return NULL;
+}
+
+static void poll_save(void)
+{
+    if (!hz.pending)
+        return;
+    GLenum state = glClientWaitSync(hz.pending, 0, 0);
+    if (state == GL_TIMEOUT_EXPIRED)
+        return;
+    glDeleteSync(hz.pending);
+    hz.pending = NULL;
+    if (state == GL_WAIT_FAILED)
+        return;
+    if (writing) {
+        pthread_join(writer, NULL);
+        writing = 0;
+    }
+    save = malloc(sizeof *save);
+    if (!save)
+        return;
+    save->magic = 0x4155485a;
+    save->version = 1;
+    save->x = hz.x;
+    save->z = hz.z;
+    memcpy(save->data, hz.mapped, BYTES);
+    strcpy(savePath, hz.path);
+    if (!pthread_create(&writer, NULL, write_snapshot, NULL))
+        writing = 1;
+    else
+        free(save);
+}
+
+void hz_select(int slot)
+{
+    if (slot == hz.slot)
+        return;
+    if (hz.pending) {
+        glDeleteSync(hz.pending);
+        hz.pending = NULL;
+    }
+    if (writing) {
+        pthread_join(writer, NULL);
+        writing = 0;
+    }
+    hz.slot = slot;
+    hz.loaded = 0;
+    hz.lastCapture = hz.lastSave = hz.lastRender = -1;
+}
+
+static void clear_buffer(int index)
+{
+    const GLuint zero = 0;
+    glClearNamedBufferData(hz.buf[index], GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
+}
+
+static void load_world(const float *eye)
+{
+    hz.x = (int)floorf(eye[0] / 32) * 32 - 4096;
+    hz.z = (int)floorf(eye[2] / 32) * 32 - 4096;
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    clear_buffer(OBS);
+    clear_buffer(ATLAS);
+    if (hz.slot >= 2) {
+        snprintf(hz.path, sizeof hz.path, "%s/../horizons-%d.bin", hz.directory, hz.slot);
+        FILE *f = fopen(hz.path, "rb");
+        if (f) {
+            Snapshot *s = malloc(sizeof *s);
+            if (s && fread(s, sizeof *s, 1, f) == 1 && fgetc(f) == EOF && s->magic == 0x4155485a &&
+                s->version == 1 && s->x % 32 == 0 && s->z % 32 == 0 && llabs((long long)s->x / 32) < 1000000 &&
+                llabs((long long)s->z / 32) < 1000000) {
+                hz.x = s->x;
+                hz.z = s->z;
+                glNamedBufferSubData(hz.buf[ATLAS], 0, BYTES, s->data);
+                hz.log("horizons: restored world %d", hz.slot);
+            }
+            free(s);
+            fclose(f);
+        }
+    }
+    hz.loaded = 1;
+    hz.log("horizons: slot %d origin %d,%d", hz.slot, hz.x, hz.z);
+}
+
+void hz_capture(GLuint p, int capture, int origin, int frame, const float *scene)
+{
+    if (hz.available != 1)
+        return;
+    int active = hz.slot && scene && (hz.lastCapture < 0 || frame - hz.lastCapture >= 30);
+    glProgramUniform1i(p, capture, active);
+    if (!active)
+        return;
+    if (!hz.loaded)
+        load_world(scene + 132);
+    glBindImageTexture(0, hz.capture, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    glProgramUniform2i(p, origin, hz.x, hz.z);
+}
+
+static int resize(int w, int h)
+{
+    if (hz.width == w && hz.height == h)
+        return 1;
+    hz.width = hz.height = 0;
+    glDeleteTextures(1, &hz.color);
+    glDeleteTextures(1, &hz.depth);
+    glCreateTextures(GL_TEXTURE_2D, 1, &hz.color);
+    glCreateTextures(GL_TEXTURE_2D, 1, &hz.depth);
+    glTextureStorage2D(hz.color, 1, GL_RGBA16F, w, h);
+    glTextureStorage2D(hz.depth, 1, GL_DEPTH_COMPONENT24, w, h);
+    glNamedFramebufferTexture(hz.fbo, GL_COLOR_ATTACHMENT0, hz.color, 0);
+    glNamedFramebufferTexture(hz.fbo, GL_DEPTH_ATTACHMENT, hz.depth, 0);
+    if (glCheckNamedFramebufferStatus(hz.fbo, GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return 0;
+    hz.width = w;
+    hz.height = h;
+    return 1;
+}
+
+static void update_atlas(int frame)
+{
+    glUseProgram(hz.reduce);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    int src = 0, dst = 0;
+    for (int w = 2048; w >= 256; w /= 2) {
+        glUniform1i(0, w);
+        glUniform1i(1, src);
+        glUniform1i(2, dst);
+        glDispatchCompute(w / 16, w / 16, 1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        src = dst;
+        dst += w * w;
+    }
+    hz.lastCapture = frame;
+    if (hz.slot >= 2 && !hz.pending && (hz.lastSave < 0 || frame - hz.lastSave >= 600)) {
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        glCopyNamedBufferSubData(hz.buf[ATLAS], hz.buf[SNAPSHOT], 0, 0, BYTES);
+        hz.pending = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        hz.lastSave = frame;
+    }
+}
+
+unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius, int farRadius)
+{
+    if (!hz.loaded || !hz.slot || hz.available != 1 || !scene || depthUnit < 0 || depthUnit >= 32)
+        return 0;
+    GLint vp[4], texture = 0, tw = 0, th = 0;
+    glGetIntegerv(GL_VIEWPORT, vp);
+    int w = vp[2], h = vp[3];
+    if (vp[0] || vp[1] || w <= 0 || h <= 0 || w > 8192 || h > 8192)
+        return 0;
+    glGetIntegeri_v(GL_TEXTURE_BINDING_2D, depthUnit, &texture);
+    if (!texture)
+        return 0;
+    glGetTextureLevelParameteriv(texture, 0, GL_TEXTURE_WIDTH, &tw);
+    glGetTextureLevelParameteriv(texture, 0, GL_TEXTURE_HEIGHT, &th);
+    if (tw != w || th != h || !resize(w, h))
+        return 0;
+    if (hz.lastRender == frame)
+        return hz.color;
+    hz.lastRender = frame;
+    poll_save();
+    GLint prev, vao, framebuffer, indirect, ssbo, indexed[5], func;
+    GLint64 starts[5], sizes[5];
+    GLboolean depthMask, mask[4];
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+    glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &indirect);
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &ssbo);
+    glGetIntegerv(GL_DEPTH_FUNC, &func);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+    glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask);
+    GLboolean blend = glIsEnabledi(GL_BLEND, 0), scissor = glIsEnabledi(GL_SCISSOR_TEST, 0);
+    GLboolean cull = glIsEnabled(GL_CULL_FACE), depth = glIsEnabled(GL_DEPTH_TEST);
+    for (int i = 0; i < 5; i++) {
+        glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, i, &indexed[i]);
+        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, i, &starts[i]);
+        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, i, &sizes[i]);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, hz.buf[i]);
+    }
+    if (hz.lastCapture < 0 || frame - hz.lastCapture >= 30)
+        update_atlas(frame);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    clear_buffer(COVERAGE);
+    glUseProgram(hz.coverage);
+    glUniform1i(glGetUniformLocation(hz.coverage, "sceneDepth"), depthUnit);
+    glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    GLuint commands[4][4];
+    for (unsigned i = 0; i < 4; i++) {
+        commands[i][0] = 30;
+        commands[i][1] = 0;
+        commands[i][2] = 0;
+        commands[i][3] = i * 65536;
+    }
+    glNamedBufferSubData(hz.buf[COMMANDS], 0, sizeof commands, commands);
+    glUseProgram(hz.mesh);
+    glUniformMatrix4fv(0, 1, GL_FALSE, scene + 64);
+    glUniform3f(4, scene[132] - hz.x, scene[133], scene[134] - hz.z);
+    glUniform2i(5, w, h);
+    glUniform2i(6, nearRadius, farRadius);
+    glDispatchCompute(16, 16, farRadius <= 1024 ? 2 : farRadius <= 2048 ? 3 : 4);
+    glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, hz.fbo);
+    glDisablei(GL_SCISSOR_TEST, 0);
+    glDisablei(GL_BLEND, 0);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
+    glColorMaski(0, 1, 1, 1, 1);
+    const float zero[4] = {0}, one = 1;
+    glClearBufferfv(GL_COLOR, 0, zero);
+    glClearBufferfv(GL_DEPTH, 0, &one);
+    glUseProgram(hz.terrain);
+    glUniformMatrix4fv(0, 1, GL_FALSE, scene + 64);
+    glUniform3f(4, scene[132] - hz.x, scene[133], scene[134] - hz.z);
+    glBindVertexArray(hz.vao);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, hz.buf[COMMANDS]);
+    glMultiDrawArraysIndirect(GL_TRIANGLES, NULL, 4, 0);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, indirect);
+    glBindVertexArray(vao);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+    glUseProgram(prev);
+    glColorMaski(0, mask[0], mask[1], mask[2], mask[3]);
+    glDepthMask(depthMask);
+    glDepthFunc(func);
+    if (!depth)
+        glDisable(GL_DEPTH_TEST);
+    if (cull)
+        glEnable(GL_CULL_FACE);
+    if (blend)
+        glEnablei(GL_BLEND, 0);
+    if (scissor)
+        glEnablei(GL_SCISSOR_TEST, 0);
+    for (int i = 0; i < 5; i++) {
+        if (indexed[i] && sizes[i] > 0)
+            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, i, indexed[i], starts[i], sizes[i]);
+        else
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, indexed[i]);
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+    return hz.color;
+}

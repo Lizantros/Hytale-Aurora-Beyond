@@ -6,6 +6,7 @@
 #include "Reconstruction_inc.glsl"
 #include "AU_Settings.glsl"
 #include "AU_Temporal.glsl"
+#include "AU_Horizons.glsl"
 
 uniform sampler2D uColorTexture;
 uniform sampler2D uPreviousColorTexture;
@@ -75,9 +76,13 @@ void main()
     }
     // Reproject: this pixel's view-space position -> previous frame's screen position.
     float lin = min(texture(uHookDepth, currentUV).r, 1.0);
-    vec3 posVS = AU_ViewPosition(currentUV, lin * FarClip);
+    float distantDepth = 0.0;
+#if AU_HORIZONS
+    if (lin >= 1.0) distantDepth = AU_DistantSurface(currentUV).a;
+#endif
+    vec3 posVS = AU_ViewPosition(currentUV, distantDepth > 0.0 ? distantDepth : lin * FarClip);
     vec2 prevUV = AU_PreviousUV(mat3(InvViewMatrix) * posVS, true);
-    if (lin >= 1.0) prevUV = AU_PreviousSkyUV(mat3(InvViewMatrix) * posVS, true);
+    if (lin >= 1.0 && distantDepth <= 0.0) prevUV = AU_PreviousSkyUV(mat3(InvViewMatrix) * posVS, true);
     if (lin * FarClip < AU_NEAR_IGNORE) prevUV = uv;
     bool offscreen = uHookHistoryValid == 0 || any(lessThan(prevUV, uPixelSize * 0.5)) || any(greaterThan(prevUV, vec2(1.0) - uPixelSize * 0.5));
 

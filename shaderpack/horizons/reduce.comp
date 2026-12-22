@@ -1,0 +1,33 @@
+#version 420 core
+#extension GL_ARB_explicit_uniform_location : require
+#extension GL_ARB_compute_shader : require
+#extension GL_ARB_shader_storage_buffer_object : require
+#extension GL_ARB_shading_language_420pack : require
+layout(local_size_x=16, local_size_y=16) in;
+layout(std430,binding=0) buffer Observations { uint live[]; };
+layout(std430,binding=1) buffer Atlas { uint cells[]; };
+layout(location=0) uniform int width;
+layout(location=1) uniform int src;
+layout(location=2) uniform int dst;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    int index = x + y * width;
+    if (width == 2048) {
+        // Replace a column on observation, including when its height drops.
+        if (live[index] != 0u) cells[index] = live[index];
+        live[index] = 0u;
+        return;
+    }
+    int i = src + 2*x + 4*y*width;
+    uvec4 sum = uvec4(0);
+    uint n = 0u;
+    for (int k = 0; k < 4; ++k) {
+        uint v = cells[i + (k&1) + (k>>1)*2*width];
+        if (v == 0u) continue;
+        sum += uvec4(v>>16, (v>>10)&31u, (v>>5)&31u, v&31u);
+        n++;
+    }
+    uvec4 a = (sum + n/2u) / max(n, 1u);
+    cells[dst+index] = n == 0u ? 0u : (a.x<<16) | (a.y<<10) | (a.z<<5) | a.w;
+}

@@ -13,6 +13,12 @@
 
 // ---- General -------------------------------------------------------------------------
 #define AU_MENU_KEY 36
+#define AU_FAST_LIGHTS 0
+#define AU_FAST_SAMPLING 0
+#define AU_DISTANCE_SHADING 0
+#define AU_HORIZONS 0
+#define AU_HORIZON_NEAR 384
+#define AU_HORIZON_FAR 2048
 #define AU_PERF_OVERLAY 0               // in-game performance panel: 0 off, 1 frame rate, 2 detailed
 #define AU_PERF_OVERLAY_POS 0           // overlay corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right
 #define AU_SUN_MAX_ELEVATION 0.92   // sin(max sun elevation) of Hytale's sun path, maps time-of-day factors

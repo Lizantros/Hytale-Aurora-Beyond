@@ -76,6 +76,15 @@ static void menu_profile_set(const char *name, double value)
         if (!strcmp(g_mo[index].define, name) && g_mo[index].present) g_mo[index].value = value;
 }
 
+// Personal controls survive quality changes and do not mark a profile as edited.
+static int menu_profile_personal(const char *name)
+{
+    return !strcmp(name, "AU_MENU_KEY") || !strcmp(name, "AU_DLSS_FRAMEGEN")
+        || !strcmp(name, "AU_FAST_LIGHTS") || !strcmp(name, "AU_FAST_SAMPLING")
+        || !strcmp(name, "AU_DISTANCE_SHADING") || !strncmp(name, "AU_HORIZON", 10)
+        || !strncmp(name, "AU_PERF_OVERLAY", 15);
+}
+
 static void menu_profile_builtin(int selected)
 {
     static const struct {
@@ -94,9 +103,8 @@ static void menu_profile_builtin(int selected)
     int rtx = selected < 6;
     for (int index = 0; index < g_nMo; index++) {
         MenuOpt *entry = &g_mo[index];
-        if (entry->present && !strncmp(entry->define, "AU_", 3) && strcmp(entry->define, "AU_MENU_KEY")
-            && strcmp(entry->define, "AU_DLSS_FRAMEGEN")
-            && strncmp(entry->define, "AU_PERF_OVERLAY", 15)) entry->value = entry->def;
+        if (entry->present && !strncmp(entry->define, "AU_", 3) && !menu_profile_personal(entry->define))
+            entry->value = entry->def;
     }
     menu_profile_set("AU_PRESET", rtx ? 2 : 1);
     menu_profile_set("AU_DLSS", rtx && AU_HAS_DLSS);
@@ -165,9 +173,7 @@ static void menu_profile_apply(void)
     if (!saved) menu_profile_builtin(selected);
     for (int index = 0; saved && index < g_nMo; index++) {
         MenuOpt *option = &g_mo[index];
-        if (!option->present || strncmp(option->define, "AU_", 3) || !strcmp(option->define, "AU_MENU_KEY")
-            || !strcmp(option->define, "AU_DLSS_FRAMEGEN")
-            || !strncmp(option->define, "AU_PERF_OVERLAY", 15)) continue;   // personal: profiles keep them
+        if (!option->present || strncmp(option->define, "AU_", 3) || menu_profile_personal(option->define)) continue;
         char *end = NULL;
         char *token = find_define_value(saved, option->define, &end);
         if (!token) {

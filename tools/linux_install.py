@@ -78,7 +78,7 @@ def build_proxy(force=False, backend="native", client=None):
     build_env = os.environ.copy()
     build_env["AU_DLSS"] = "1" if dlss_supported else "0"
     previous_dlss = proxy.is_file() and linux_hook.DLSS_MARKER in proxy.read_bytes()
-    inputs = [ROOT / "hook/aud_dlss.c", ROOT / "hook/aud_framegen_linux.c", ROOT / "build.sh", *(ROOT / "hook").glob("*.h"), ROOT / "hook/hook.c", ROOT / "hook/sdl_proxy.map"]
+    inputs = [ROOT / "hook/aud_dlss.c", ROOT / "hook/aud_framegen_linux.c", ROOT / "build.sh", *(ROOT / "hook").glob("*.h"), *(ROOT / "hook").glob("horizons.c"), ROOT / "hook/hook.c", ROOT / "hook/sdl_proxy.map"]
     if force or previous_dlss != dlss_supported or not proxy.is_file() or any(p.stat().st_mtime_ns > proxy.stat().st_mtime_ns for p in inputs):
         try:
             subprocess.run(["bash", str(ROOT / "build.sh")], check=True, env=build_env)
@@ -96,6 +96,8 @@ def main():
     parser.add_argument("--client-dir", type=Path, help="Folder containing the native HytaleClient")
     parser.add_argument("--backend", choices=("native", "flatpak"), help="Override launcher detection")
     parser.add_argument("--launcher", type=Path, help="Native hytale-launcher executable")
+    parser.add_argument("--horizons", action="store_true", help="Enable Linux terrain LOD and distance shading. New caches are session-only.")
+    parser.add_argument("--optimized", action="store_true", help="Enable sparse lights and adaptive sampling while keeping the existing profile")
     parser.add_argument("--build", action="store_true", help="Rebuild even if a library is already present")
     parser.add_argument("--uninstall", action="store_true", help="Restore the original SDL3 library and keep shader settings")
     parser.add_argument("--launch", action="store_true", help=argparse.SUPPRESS)
@@ -139,9 +141,9 @@ def main():
         if backend == "native":
             if not launcher:
                 launcher = next((p / "hytale-launcher" for p in client.parents if (p / "hytale-launcher").is_file()), None)
-        proxy = build_proxy(args.build, backend, client)
+        proxy = build_proxy(args.build or args.horizons, backend, client)
         prepare(executable, ROOT / "shaderpack", client.parent / "Assets.zip")
-        installed_pack = linux_hook.install(client, proxy, ROOT / "shaderpack")
+        installed_pack = linux_hook.install(client, proxy, ROOT / "shaderpack", optimized=args.optimized, horizons=args.horizons)
         config = {"client_dir": str(client), "backend": backend,
                   "client_fingerprint": fingerprint(executable), "launcher": str(launcher) if launcher else None,
                   "automatic": True, "installed_pack": str(installed_pack)}

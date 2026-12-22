@@ -11,6 +11,7 @@ import tempfile
 
 OWNER = "aurora-shaders-sdl-proxy-v1"
 MARKER = b"AURORA_SDL_PROXY_V1"
+HORIZONS_MARKER = b"AURORA_HORIZONS_V1"
 DLSS_MARKER = b"AURORA_LINUX_DLSS_V1"
 MAC = sys.platform == "darwin"
 # On macOS the libraries live inside the signed app bundle; the pack stays outside, in Client/.aurora.
@@ -102,7 +103,7 @@ def atomic_copy(source, target):
         pending.unlink(missing_ok=True)
 
 
-def merge_settings(defaults, previous, dlss_supported=False):
+def merge_settings(defaults, previous, dlss_supported=False, *, optimized=False, horizons=False):
     scalar = r"(?m)^(#define\s+(AU_\w+)\s+)([-+]?\d+(?:\.\d+)?)(?=\s|$)"
     values = {match[1]: match[2] for match in re.findall(scalar, previous)}
     # Older Linux installers zeroed every DLSS option, including motion/jitter
@@ -114,6 +115,12 @@ def merge_settings(defaults, previous, dlss_supported=False):
     def update(match):
         name = match[2]
         value = values.get(name, match[3])
+        if optimized and name in ("AU_FAST_LIGHTS", "AU_FAST_SAMPLING"):
+            value = "1"
+        if horizons and name == "AU_DISTANCE_SHADING":
+            value = "1"
+        if horizons and name == "AU_HORIZONS" and float(value) == 0:
+            value = "1"  # Session only. Persistent world slots are explicit.
         if legacy_dlss_zeroed and name.startswith("AU_DLSS_") and float(value) == 0:
             value = match[3]
         # Disable the backend, not its tuning values: they must survive a later
@@ -139,7 +146,7 @@ def write_state(directory, saved):
         pending.unlink(missing_ok=True)
 
 
-def install(client, proxy, pack):
+def install(client, proxy, pack, *, optimized=False, horizons=False):
     require_stopped(client)
     directory, saved = state(client)
     library, backup = client / LIBRARY, client / BACKUP
@@ -149,6 +156,8 @@ def install(client, proxy, pack):
         directory, saved = state(client)
     if library.is_symlink() or backup.is_symlink():
         raise ValueError("SDL3 or its backup is a symlink; refusing to replace it")
+    if horizons and HORIZONS_MARKER not in proxy.read_bytes():
+        raise ValueError("Horizons requires a Linux build with GL/glcorearb.h. Install OpenGL development headers and rebuild.")
     if not is_proxy(proxy):
         raise ValueError("Build the automatic hook first with ./build.sh")
     if not library.is_file():
@@ -191,7 +200,9 @@ def install(client, proxy, pack):
             shutil.copytree(previous_presets, stage / "shaderpack/presets", dirs_exist_ok=True)
         if staged_settings.is_file():
             previous = settings.read_text(encoding="utf-8-sig") if saved and settings.is_file() else ""
-            staged_settings.write_text(merge_settings(staged_settings.read_text(encoding="utf-8-sig"), previous, DLSS_MARKER in proxy.read_bytes()), encoding="utf-8")
+            merged = merge_settings(staged_settings.read_text(encoding="utf-8-sig"), previous,
+                                    DLSS_MARKER in proxy.read_bytes(), optimized=optimized, horizons=horizons)
+            staged_settings.write_text(merged, encoding="utf-8")
         shutil.copy2(original, stage / "original.so")
         shutil.copy2(proxy, stage / "proxy.so")
         old_pack = stage / "previous-pack"

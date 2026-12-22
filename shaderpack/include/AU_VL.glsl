@@ -74,6 +74,11 @@ vec3 GetVolumetricLight(vec3 nPlayerPos, float lViewPos1, bool sky, float dither
     float rayLenGuess = !sky ? lViewPos1 : 1.0e9;
     int nearSamples = int(mix(float(AU_LIGHTSHAFT_SAMPLES), 1.5 * float(AU_LIGHTSHAFT_SAMPLES), vlSceneIntensity)
                           * clamp(48.0 / max(rayLenGuess, 1.0), 1.0, 1.75));
+#if AU_DISTANCE_SHADING
+    // Keep indoor rays and their boosted sample budget intact.
+    nearSamples = min(nearSamples, max(6, int(ceil(float(nearSamples) *
+        (1.0 - 0.60 * smoothstep(80.0, 320.0, rayLenGuess) * (1.0 - vlSceneIntensity))))));
+#endif
     int farSamples = 1;
     float fogCurve = mix(0.9, 0.5, max(vlSceneIntensity, rainFactor));
     float sampleDistribution = mix(2.0, 1.5, vlSceneIntensity);

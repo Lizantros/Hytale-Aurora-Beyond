@@ -19,6 +19,10 @@
 #include <wctype.h>
 #include <stddef.h>
 
+#if AU_HAS_HORIZONS
+#include "horizons.h"
+#endif
+
 #ifndef AU_HAS_DLSS
 #define AU_HAS_DLSS 0
 #endif
@@ -364,6 +368,10 @@ static void expand(Str *out, const char *text, int depth)
                             str_cstr(out, "\n#undef AU_DLSS\n#define AU_DLSS 0\n");
                     }
 #endif
+#if !AU_HAS_HORIZONS
+                    if (!strcmp(name, "AU_Settings.glsl"))
+                        str_cstr(out, "\n#undef AU_HORIZONS\n#define AU_HORIZONS 0\n");
+#endif
 #ifdef __APPLE__
                     // macOS OpenGL 4.1 has no image load/store: no voxel grid, no image-based GI history.
                     if (!strcmp(name, "AU_Settings.glsl"))
@@ -522,6 +530,9 @@ typedef struct {
     GLint locCurrentProjection;
     GLint locGICompact, locGISourceSize, locGIPreviousInverse, locGIPreviousDepth;
     GLint locVoxGeo, locVoxCol;
+#if AU_HAS_HORIZONS
+    GLint locCapture, locOrigin, locHorizon, locHorizonValid;
+#endif
     GLint locNativeEmission;
     GLint locMaterialLOD;
     GLint locJitter, locUIFragmentScale;
@@ -1028,7 +1039,12 @@ static int relink_program(GLuint prog, ProgRec *p, int useOverrides)
 #define MAX_UNITS 48
 #define HOOK_UNIT_BASE 32
 #else
+#if AU_HAS_HORIZONS
+#define MAX_UNITS 33
+#define HORIZON_UNIT 32
+#else
 #define MAX_UNITS 32
+#endif
 #define HOOK_UNIT_BASE 16
 #endif
 typedef struct { GLenum target; GLuint tex; GLuint sampler; } UnitState;
@@ -1214,6 +1230,13 @@ static int g_postPresent;                 // the frame is on the window: UI foll
 
 // Terrain program in use (materials): the atlas is bound by draw time, not at glUseProgram.
 static ProgRec *g_matProgRec;
+static int terrainRecording;
+static uint64_t terrainDraws, terrainVertices;
+#if AU_HAS_HORIZONS
+static int horizonSlot, horizonNear, horizonFar, horizonFrame = -1;
+static GLuint horizonImage;
+#endif
+static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances);
 static void materials_draw_check(void);
 static void materials_use(ProgRec *p);
 typedef struct { GLint viewport[4], scissor[4]; int active, fragmentLocation; } RenderUIState;
@@ -1224,6 +1247,7 @@ AU_GL_EXPORT void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
 {
     ProgRec *program = g_curProg ? prog_rec(g_curProg, 0) : NULL;
     if (program) temporal_prepare(program);
+    terrain_draw(program,count,1);
     share_draw_capture();
     if (g_matProgRec) materials_draw_check();
     if (g_giProg && g_giProg == g_curProg) { gi_draw(mode, first, count); return; }
@@ -1240,6 +1264,7 @@ AU_GL_EXPORT void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum typ
 {
     ProgRec *program = g_curProg ? prog_rec(g_curProg, 0) : NULL;
     if (program) temporal_prepare(program);
+    terrain_draw(program,count,1);
     share_draw_capture();
     if (g_matProgRec) materials_draw_check();
     if (g_dlssPending && dlss_present()) return;
@@ -1254,6 +1279,7 @@ static void APIENTRY hook_glDrawArraysInstanced(GLenum mode, GLint first, GLsize
 {
     ProgRec *program = g_curProg ? prog_rec(g_curProg, 0) : NULL;
     if (program) temporal_prepare(program);
+    terrain_draw(program,count,inst);
     share_draw_capture();
     if (g_matProgRec) materials_draw_check();
     framegen_before_ui(program);
@@ -1266,6 +1292,7 @@ static void APIENTRY hook_glDrawElementsInstanced(GLenum mode, GLsizei count, GL
 {
     ProgRec *program = g_curProg ? prog_rec(g_curProg, 0) : NULL;
     if (program) temporal_prepare(program);
+    terrain_draw(program,count,inst);
     share_draw_capture();
     if (g_matProgRec) materials_draw_check();
     framegen_before_ui(program);
@@ -1695,6 +1722,54 @@ static int shaft_bind(int w, int h)
     return 1;
 }
 
+static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances)
+{
+    if (!p || !p->linked || !p->extrasChecked) return;
+    if (terrainRecording && !strcmp(p->pname, "MapChunkFS")) {
+        terrainDraws++;
+        terrainVertices += (uint64_t)count * instances;
+    }
+#if AU_HAS_HORIZONS
+    if (!horizonSlot) return;
+    const float *scene = g_temporalFrame == g_frame ? g_temporalScene : NULL;
+    if (p->locCapture >= 0) {
+        static int ready, lastFrame = -1;
+        static GLuint lastProgram;
+        if (!ready) {
+            char directory[MAX_PATH];
+            au_to_utf8(directory,sizeof directory,g_packDir);
+            hz_setup(real_wglGetProcAddress,read_file,logf_,directory);
+            ready = 1;
+        }
+        if (scene && (lastFrame != g_frame || lastProgram != g_curProg)) {
+            hz_capture(g_curProg,p->locCapture,p->locOrigin,g_frame,scene);
+            lastFrame = g_frame;
+            lastProgram = g_curProg;
+        }
+    }
+    if (p->locHorizon < 0) return;
+    if (horizonFrame != g_frame && scene && !strcmp(p->pname,"DeferredFS")) {
+        int unit = -1;
+        for (int i=0;i<p->nuni;i++) {
+            UniformRec *u = &p->uni[i];
+            if (u->fn == U_1I && u->data && !strcmp(u->name,"uDepthTexture")) unit = *(GLint *)u->data;
+        }
+        profile_use("Horizons terrain");
+        horizonImage = hz_render(g_frame,scene,unit,horizonNear,horizonFar);
+        horizonFrame = g_frame;
+        profile_use("DeferredFS");
+    }
+    int valid = horizonFrame == g_frame && horizonImage;
+    r_glUniform1i(p->locHorizonValid, valid);
+    if (valid) {
+        r_glActiveTexture(GL_TEXTURE0 + HORIZON_UNIT);
+        r_glBindTexture(GL_TEXTURE_2D,horizonImage);
+        if (r_glBindSampler) r_glBindSampler(HORIZON_UNIT,0);
+        g_units[HORIZON_UNIT] = (UnitState){GL_TEXTURE_2D,horizonImage,0};
+        r_glActiveTexture(GL_TEXTURE0 + g_activeUnit);
+    }
+#endif
+}
 static void gi_draw(GLenum mode, GLint first, GLsizei count)
 {
     ProgRec *program = prog_rec(g_curProg, 0);
@@ -2736,6 +2811,14 @@ static void check_extras(GLuint prog, ProgRec *p)
     p->locHistoryValid = r_glGetUniformLocation(prog, "uHookHistoryValid");
     if (p->locPreviousVP >= 0 || p->locSceneJitter >= 0 || p->locHistoryValid >= 0) p->hasExtras = 1;
     if (p->locJitter >= 0) p->hasExtras = 1;
+#if AU_HAS_HORIZONS
+    p->locCapture = r_glGetUniformLocation(prog,"uHookCapture");
+    p->locOrigin = r_glGetUniformLocation(prog,"uHookCacheOrigin");
+    p->locHorizon = r_glGetUniformLocation(prog,"uHookHorizon");
+    p->locHorizonValid = r_glGetUniformLocation(prog,"uHookHorizonValid");
+    if (p->locHorizon >= 0) r_glUniform1i(p->locHorizon,HORIZON_UNIT);
+    if (p->locCapture >= 0) r_glUniform1i(r_glGetUniformLocation(prog,"auTerrainCapture"),0);
+#endif
     p->locVoxGeo = r_glGetUniformLocation(prog, "auVoxGeo");
     p->locVoxCol = r_glGetUniformLocation(prog, "auVoxCol");
     if (p->locVoxGeo >= 0) r_glUniform1i(p->locVoxGeo, VOX_UNIT_GEO);
@@ -2916,10 +2999,13 @@ static void profile_frame_marker(void)
         if (!gen) gen = (PFN_glGenQueries)real_wglGetProcAddress("glGenQueries");
         if (!g_profQ[0] && gen) gen(PROF_MAX, g_profQ);
         if (!g_profQ[0]) { g_profState = 0; return; }
+        terrainRecording = 1;
+        terrainDraws = terrainVertices = 0;
         g_profState = 2;
         g_profN = 0;
         profile_use("PostEffectFS");
     } else if (g_profState == 2) {
+        terrainRecording = 0;
         g_profState = 3;
         g_profWait = 0;
     }
@@ -2968,6 +3054,7 @@ static void profile_collect(void)
         if (k == nn && nn < 128) { snprintf(names[nn], 48, "%.47s", g_profName[i]); ms[nn] = 0; counts[nn] = 0; nn++; }
         if (k < 128) { ms[k] += d; counts[k]++; }
     }
+    logf_("PROFILE terrain draws=%llu submitted=%llu", (unsigned long long)terrainDraws, (unsigned long long)terrainVertices);
     logf_("PROFILE frame GPU %.2f ms over %d passes:", total, g_profN - 1);
     for (int pass = 0; pass < nn; pass++) {
         int best = -1;
@@ -2999,6 +3086,14 @@ static double settings_num(const char *txt, const char *name, double def)
 static void settings_load(void)
 {
     char *txt = read_file("include\\AU_Settings.glsl", NULL);
+#if AU_HAS_HORIZONS
+    horizonSlot = (int)settings_num(txt,"AU_HORIZONS",0);
+    if (horizonSlot < 0 || horizonSlot > 5) horizonSlot = 0;
+    horizonNear = (int)fmin(512,fmax(64,settings_num(txt,"AU_HORIZON_NEAR",384)));
+    horizonFar = (int)fmin(4096,fmax(1024,settings_num(txt,"AU_HORIZON_FAR",2048)));
+    horizonFrame = -1;
+    hz_select(horizonSlot);
+#endif
     menu_hotkey_set(settings_num(txt, "AU_MENU_KEY", 36));
     g_setDlssJitter = settings_num(txt, "AU_DLSS_JITTER", 1);
     g_setJitterSX = settings_num(txt, "AU_DLSS_JITTER_SX", 1);
@@ -3410,6 +3505,9 @@ static void menu_load(void)
         char *s2 = NULL;
         for (char *t = strtok_s(line, "|", &s2); t && nf < 5; t = strtok_s(NULL, "|", &s2)) f[nf++] = menu_trim(t);
         if (nf < 3) continue;
+#if !AU_HAS_HORIZONS
+        if (!strncmp(f[0],"AU_HORIZON",10)) continue;
+#endif
         m->tab = g_menuTabCount > 0 ? g_menuTabCount - 1 : 0;
         if (g_menuTabCount > 0) g_menuTabs[m->tab].count++;
         if (nf >= 5) to_wide(m->help, 192, f[4]);
@@ -3803,8 +3901,7 @@ static void menu_change(int dir, int reset)
     }
     if (fabs(v - m->value) < 1e-9) return;
     m->value = v;
-    if (strcmp(m->define, "AU_MENU_KEY") && strcmp(m->define, "AU_DLSS_FRAMEGEN")
-        && strncmp(m->define, "AU_PERF_OVERLAY", 15)) g_menuProfileModified = 1;
+    if (!menu_profile_personal(m->define)) g_menuProfileModified = 1;
     if (!strcmp(m->define, "AU_PATH_TRACING") && v > 0.5) menu_profile_set("AU_PRESET", 2);
     if (m->kind == MO_PACK) {
         g_toggleOff = v < 0.5;
@@ -3846,8 +3943,7 @@ static void menu_pointer_range(int optionIndex)
     if (value > option->max) value = option->max;
     if (fabs(value - option->value) < 1e-9) return;
     option->value = value;
-    if (strcmp(option->define, "AU_MENU_KEY") && strcmp(option->define, "AU_DLSS_FRAMEGEN")
-        && strncmp(option->define, "AU_PERF_OVERLAY", 15)) g_menuProfileModified = 1;
+    if (!menu_profile_personal(option->define)) g_menuProfileModified = 1;
     g_menuWriteAt = now_sec() + 0.35;
     _snwprintf(g_menuStatus, 96, L"Applying...");
     g_menuDirty = 1;
