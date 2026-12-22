@@ -15,12 +15,12 @@
 __attribute__((used)) static const char marker[] = "AURORA_HORIZONS_V1";
 
 enum { BASE = 2048 * 2048, WORDS = BASE + BASE / 4 + BASE / 16 + BASE / 64, BYTES = BASE * 4 };
-enum { OBS, ATLAS, COVERAGE, COMMANDS, MESH, REACH, SNAPSHOT, NBUF };
+enum { OBS, ATLAS, COVERAGE, COMMANDS, MESH, REACH, NATIVE, SNAPSHOT, NBUF };
 static struct {
-    int legacyGLSL, slot, available, loaded, x, z, width, height, lastCapture, lastSave, lastRender;
+    int legacyGLSL, slot, available, loaded, x, z, width, height, captures, lastCapture, lastSave, lastRender;
     int moving, nextX, nextZ; // the atlas window is being moved: captures wait
     GLuint buf[NBUF], capture, vao, fbo, color, depth;
-    GLuint reduce, coverage, mesh, terrain, reachProgram, mask, compare, compareVao;
+    GLuint reduce, coverage, mesh, terrain, reachProgram, compare, compareVao;
     GLuint shot, shotFbo;
     int shotW, shotH;
     void *mapped;
@@ -238,11 +238,10 @@ void hz_setup(HzProc (*get)(const char *), char *(*read)(const char *, size_t *)
     hz.mesh = program("horizons/mesh.comp", NULL);
     hz.terrain = program("horizons/terrain.vert", "horizons/terrain.frag");
     hz.reachProgram = program("horizons/reach.comp", NULL);
-    hz.mask = program("horizons/compare.vert", "horizons/mask.frag");
-    if (!hz.reduce || !hz.coverage || !hz.mesh || !hz.terrain || !hz.reachProgram || !hz.mask)
+    if (!hz.reduce || !hz.coverage || !hz.mesh || !hz.terrain || !hz.reachProgram)
         return;
     glCreateBuffers(NBUF, hz.buf);
-    const int sizes[NBUF] = {BYTES, WORDS * 4, 128 * 128 * 4, 64, 4 * 65536 * 16, HZ_SECTORS * 4, BYTES};
+    const int sizes[NBUF] = {BYTES, WORDS * 4, 128 * 128 * 4, 64, 4 * 65536 * 16, HZ_SECTORS * 4, 256 * 256 * 4, BYTES};
     for (int i = 0; i < NBUF; i++) {
         GLbitfield flags =
             i == REACH ? GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT :
@@ -417,6 +416,12 @@ static void snapshot(int frame)
     hz.lastSave = frame;
 }
 
+static void clear_buffer(int index)
+{
+    const GLuint zero = 0;
+    glClearNamedBufferData(hz.buf[index], GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
+}
+
 static void poll_stream(GLuint64 wait)
 {
     if (hz.pending) {
@@ -441,6 +446,7 @@ static void poll_stream(GLuint64 wait)
     hz.x = hz.nextX;
     hz.z = hz.nextZ;
     glCopyNamedBufferSubData(hz.buf[SNAPSHOT], hz.buf[ATLAS], 0, 0, BYTES);
+    clear_buffer(NATIVE);
     hz.lastCapture = -1; // rebuild the coarser levels now
     hz.log("horizons: slot %d origin %d,%d", hz.slot, hz.x, hz.z);
 }
@@ -467,12 +473,6 @@ void hz_select(int slot)
     hz.lastCapture = hz.lastSave = hz.lastRender = -1;
 }
 
-static void clear_buffer(int index)
-{
-    const GLuint zero = 0;
-    glClearNamedBufferData(hz.buf[index], GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
-}
-
 static int window_origin(float eye)
 {
     return (int)floorf((eye + REGION / 2) / REGION) * REGION - 4096;
@@ -483,6 +483,7 @@ static void load_world(const float *eye)
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     clear_buffer(OBS);
     clear_buffer(ATLAS);
+    clear_buffer(NATIVE);
     hz.x = hz.nextX = window_origin(eye[0]);
     hz.z = hz.nextZ = window_origin(eye[2]);
     hz.loaded = hz.moving = 1;
@@ -540,12 +541,13 @@ static int resize(int w, int h)
     return 1;
 }
 
-static void update_atlas(int frame, const float *scene, int depthUnit)
+static void update_atlas(int frame, const float *scene, int depthUnit, int nearRadius)
 {
     glUseProgram(hz.reduce);
     glUniformMatrix4fv(3, 1, GL_FALSE, scene + 64);
     glUniform3f(7, scene[132] - hz.x, scene[133], scene[134] - hz.z);
     glUniform1i(8, depthUnit);
+    glUniform2i(9, ++hz.captures, nearRadius);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     int src = 0, dst = 0;
     for (int w = 2048; w >= 256; w /= 2) {
@@ -564,8 +566,8 @@ static void update_atlas(int frame, const float *scene, int depthUnit)
 
 // The game's GL state that drawing the terrain changes.
 typedef struct {
-    GLint prev, vao, framebuffer, indirect, ssbo, indexed[6], func;
-    GLint64 starts[6], sizes[6];
+    GLint prev, vao, framebuffer, indirect, ssbo, indexed[7], func;
+    GLint64 starts[7], sizes[7];
     GLboolean depthMask, mask[4], blend, scissor, cull, depth;
 } State;
 
@@ -583,7 +585,7 @@ static void save_state(State *g)
     g->scissor = glIsEnabledi(GL_SCISSOR_TEST, 0);
     g->cull = glIsEnabled(GL_CULL_FACE);
     g->depth = glIsEnabled(GL_DEPTH_TEST);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, i, &g->indexed[i]);
         glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, i, &g->starts[i]);
         glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, i, &g->sizes[i]);
@@ -608,7 +610,7 @@ static void restore_state(const State *g)
         glEnablei(GL_BLEND, 0);
     if (g->scissor)
         glEnablei(GL_SCISSOR_TEST, 0);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         if (g->indexed[i] && g->sizes[i] > 0)
             glBindBufferRange(GL_SHADER_STORAGE_BUFFER, i, g->indexed[i], g->starts[i], g->sizes[i]);
         else
@@ -643,6 +645,7 @@ static void draw_view(const float *scene, int w, int h, int depthUnit, int nearR
     glUniform3f(4, scene[132] - hz.x, scene[133], scene[134] - hz.z);
     glUniform2i(5, w, h);
     glUniform2i(6, nearRadius, farRadius);
+    glUniform1i(7, hz.captures);
     glDispatchCompute(16, 16, farRadius <= 1024 ? 2 : farRadius <= 2048 ? 3 : 4);
     glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, hz.fbo);
@@ -688,36 +691,6 @@ const float *hz_reach(void)
     return hz.slot && hz.loaded && hz.available == 1 ? hz.reach : none;
 }
 
-// The sky, the sun and the clouds are drawn after the lighting wherever nothing is nearer than
-// the far plane. Give the distant terrain a depth just in front of it, behind all native terrain.
-void hz_mask_sky(void)
-{
-    if (hz.available != 1 || !hz.width)
-        return;
-    State state;
-    GLint texture, sampler, viewport[4];
-    save_state(&state);
-    glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 0, &texture);
-    glGetIntegeri_v(GL_SAMPLER_BINDING, 0, &sampler);
-    glGetIntegerv(GL_VIEWPORT, viewport);
-    glDisablei(GL_SCISSOR_TEST, 0);
-    glDisable(GL_CULL_FACE);
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
-    glDepthMask(GL_TRUE);
-    glColorMaski(0, 0, 0, 0, 0);
-    glUseProgram(hz.mask);
-    glBindTextureUnit(0, hz.color);
-    glBindSampler(0, 0);
-    glBindVertexArray(hz.compareVao);
-    glViewport(0, 0, hz.width, hz.height);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-    glBindTextureUnit(0, texture);
-    glBindSampler(0, sampler);
-    restore_state(&state);
-}
-
 unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius, int farRadius)
 {
     if (!hz.loaded || !hz.slot || hz.available != 1 || !scene || depthUnit < 0 || depthUnit >= 32)
@@ -742,12 +715,11 @@ unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius,
     save_state(&state);
     if (!hz.moving) {
         if (hz.lastCapture < 0 || frame - hz.lastCapture >= 30)
-            update_atlas(frame, scene, depthUnit);
+            update_atlas(frame, scene, depthUnit, nearRadius);
         follow(scene + 132, frame);
     }
     update_reach(scene, nearRadius, farRadius);
-    // Chunks are drawn whole, so the edge of the native terrain is ragged. Start inside it.
-    draw_view(scene, w, h, depthUnit, nearRadius - 48, farRadius);
+    draw_view(scene, w, h, depthUnit, nearRadius, farRadius);
     restore_state(&state);
     return hz.color;
 }

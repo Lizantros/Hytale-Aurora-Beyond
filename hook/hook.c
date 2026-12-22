@@ -1241,11 +1241,6 @@ static GLuint horizonImage;
 static unsigned g_draws; // the game's draw calls since the last FPS line
 static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances);
 static void materials_draw_check(void);
-#if AU_HAS_HORIZONS
-static void horizon_mask(const ProgRec *p);
-#else
-#define horizon_mask(p) ((void)0)
-#endif
 static void materials_use(ProgRec *p);
 typedef struct { GLint viewport[4], scissor[4]; int active, fragmentLocation; } RenderUIState;
 static RenderUIState render_ui_begin(void);
@@ -1258,13 +1253,12 @@ AU_GL_EXPORT void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
     terrain_draw(program,count,1);
     share_draw_capture();
     if (g_matProgRec) materials_draw_check();
-    if (g_giProg && g_giProg == g_curProg) { gi_draw(mode, first, count); horizon_mask(program); return; }
+    if (g_giProg && g_giProg == g_curProg) { gi_draw(mode, first, count); return; }
     if (g_dlssProg && g_dlssProg == g_curProg) { dlss_draw(mode, first, count); return; }
     if (g_dlssPending && dlss_present()) return;
     framegen_before_ui(program);
     RenderUIState ui = render_ui_begin();
     r_glDrawArrays(mode, first, count);
-    horizon_mask(program);
     render_ui_end(ui);
     framegen_after_scene(program);
 }
@@ -1757,10 +1751,6 @@ static int horizon_native(const float *scene)
     return radius;
 }
 
-static void horizon_mask(const ProgRec *p)
-{
-    if (horizonSlot && horizonFrame == g_frame && horizonImage && p && !strcmp(p->pname, "DeferredFS")) hz_mask_sky();
-}
 #endif
 
 static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances)

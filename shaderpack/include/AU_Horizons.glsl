@@ -18,4 +18,14 @@ vec4 AU_DistantSurface(vec2 uv)
     return texelFetch(uHookHorizon, clamp(ivec2(uv * vec2(size)), ivec2(0), size-1), 0);
 }
 #endif
+// For what Hytale draws behind the terrain after the lighting: true where distant terrain has
+// already filled the sky.
+bool AU_BehindDistantTerrain()
+{
+#if AU_HORIZONS
+    return uHookHorizonValid != 0 && texelFetch(uHookHorizon, ivec2(gl_FragCoord.xy), 0).a > 0.0;
+#else
+    return false;
+#endif
+}
 #endif

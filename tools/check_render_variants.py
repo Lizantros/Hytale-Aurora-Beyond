@@ -33,7 +33,7 @@ def check_terrain():
         subprocess.run(['glslangValidator', '--stdin', '-S', 'vert'], input=code, text=True, check=True)
     for path in sorted((PACK / 'horizons').glob('*')):
         subprocess.run(['glslangValidator', path], check=True)
-    print('8 chunk vertex variants and 9 terrain pipeline shaders passed')
+    print('8 chunk vertex variants and 8 terrain pipeline shaders passed')
 
 
 def check():

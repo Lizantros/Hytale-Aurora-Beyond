@@ -1,5 +1,7 @@
 #version 410 core
 // Aurora Shaders for Hytale - generic textured quads (also the sun and moon).
+#include "AU_Settings.glsl"
+#include "AU_Horizons.glsl"
 
 //-------------------------------------------------------------------------------------------------------------------------
 //                                  Shader Params
@@ -54,7 +56,10 @@ void main()
     outColor.rgb = color.rgb;
     // The sun and moon sprites sit at sky depth; make them HDR bright
     // so they stay brighter than the tonemapped sky.
-    if (gl_FragCoord.z > 0.9995) outColor.rgb *= 4.0;
+    if (gl_FragCoord.z > 0.9995) {
+        if (AU_BehindDistantTerrain()) discard;
+        outColor.rgb *= 4.0;
+    }
 
 #if WRITE_ALPHA
     outColor.a = color.a;

@@ -7,11 +7,13 @@ layout(local_size_x=16,local_size_y=16) in;
 layout(std430,binding=1) readonly buffer Atlas { uint cells[]; };
 layout(std430,binding=2) readonly buffer Coverage { uint sky[]; };
 layout(std430,binding=3) buffer Commands { uvec4 draw[4]; };
+layout(std430,binding=6) readonly buffer Native { uint native[]; };
 layout(std430,binding=4) writeonly buffer Mesh { ivec4 boxes[]; };
 layout(location=0) uniform mat4 vp;
 layout(location=4) uniform vec3 eye; // relative to atlas origin
 layout(location=5) uniform ivec2 screen;
-layout(location=6) uniform ivec2 limits;
+layout(location=6) uniform ivec2 limits; // native radius (0 draws everything), far radius
+layout(location=7) uniform int now; // last capture
 const int offset[4] = int[4](0,4194304,5242880,5505024);
 shared uint row[256];
 
@@ -31,6 +33,14 @@ uint height(int level, int width, ivec2 p) {
         if (n >= 3) v = low;
     }
     return v;
+}
+
+// Whether Hytale draws the chunk itself. Within its radius a chunk stays loaded once it has been
+// seen, even when the camera turns away. Around it only the last captures count.
+bool isNative(ivec2 block) {
+    ivec2 chunk = block>>5;
+    uint seen = native[chunk.y*256+chunk.x];
+    return seen != 0u && (distance(vec2(chunk)*32.0+16.0,eye.xz) < float(limits.x) || uint(now)-seen <= 1u);
 }
 
 // Conservative bounds for the top and vertical skirts. Leave near-plane
@@ -64,8 +74,9 @@ void main() {
     int band = max(abs(rel.x+scale/2), abs(rel.y+scale/2));
     float distanceXZ = length(vec2(anchor+rel) + float(scale)*0.5 - eye.xz);
     uint v = 0u;
-    if ((level == 0 || band >= (256<<level)) && distanceXZ >= float(limits.x) - 2.0*scale
-        && distanceXZ < float(limits.y) && all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,ivec2(width))))
+    if ((level == 0 || band >= (256<<level)) && (limits.x == 0 || distanceXZ >= 32.0)
+        && distanceXZ < float(limits.y) && all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,ivec2(width)))
+        && (limits.x == 0 || !isNative(p*scale)))
         v = height(level,width,p);
     int i = int(gl_LocalInvocationIndex);
     row[i] = v;

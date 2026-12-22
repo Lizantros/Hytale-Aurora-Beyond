@@ -151,6 +151,50 @@ static void temporal_uniforms(ProgRec *program)
                                       temporal_geometry(program) && !g_postPresent ? g_jitterNdc[1] : 0.0f);
 }
 
+static void temporal_projection(float *scene)
+{
+    float effective[16] = {0};
+    for (int column = 0; column < 4; column++)
+        for (int row = 0; row < 4; row++)
+            for (int axis = 0; axis < 4; axis++)
+                effective[column * 4 + row] += scene[64 + axis * 4 + row] * scene[80 + column * 4 + axis];
+    memcpy(scene + 48, effective, sizeof(effective));
+}
+
+// The first draw of a frame can still have the previous frame's scene buffer bound. By the
+// lighting pass the buffer is the one the terrain was drawn with: take the camera from there, or
+// what Aurora draws itself trails behind the game while the camera turns.
+static void temporal_refresh(void)
+{
+    static int checkedFrame = -1, logged;
+    if (checkedFrame == g_frame || g_temporalFrame != g_frame) return;
+    checkedFrame = g_frame;
+    typedef void (APIENTRY *GetBlockInteger)(GLuint, GLuint, GLenum, GLint *);
+    typedef void (APIENTRY *GetIndexedInteger)(GLenum, GLuint, GLint *);
+    static GetBlockInteger getBlock;
+    static GetIndexedInteger getIndexed;
+    if (!getBlock) getBlock = (GetBlockInteger)real_wglGetProcAddress("glGetActiveUniformBlockiv");
+    if (!getIndexed) getIndexed = (GetIndexedInteger)real_wglGetProcAddress("glGetIntegeri_v");
+    GLuint block = r_glGetUniformBlockIndex(g_curProg, "uboSceneDataBlock");
+    if (block == GL_INVALID_INDEX || !getBlock || !getIndexed) return;
+    GLint binding = 0, buffer = 0;
+    getBlock(g_curProg, block, 0x8a3f, &binding);
+    getIndexed(0x8a28, (GLuint)binding, &buffer);
+    TemporalBuffer *record = temporal_record((GLuint)buffer);
+    if (!record || g_frame - record->frame > 1) return;
+    if (!memcmp(record->scene + 64, g_temporalScene + 64, 80 * sizeof(float))) return;
+    float scene[SCENE_FLOATS];
+    memcpy(scene, record->scene, sizeof(scene));
+    if (!isfinite(scene[48]) || fabsf(scene[48]) < 0.001f || scene[144] <= 0.0f) return;
+    temporal_projection(scene);
+    memcpy(g_temporalScene, scene, sizeof(scene));
+#if AU_HAS_DLSS
+    aud_set_camera(scene + 32, scene + 48);
+#endif
+    g_temporalUniformProgram = 0;
+    if (!logged++) logf_("AA scene: the camera changed between the first draw and the lighting, using the later one");
+}
+
 static void temporal_prepare(ProgRec *program)
 {
     if (!program->extrasChecked) return;
@@ -190,12 +234,7 @@ static void temporal_prepare(ProgRec *program)
             record->frame = g_frame - 2; // only a write seen here makes the copy trustworthy
         }
         if (!isfinite(scene[48]) || fabsf(scene[48]) < 0.001f || scene[144] <= 0.0f) return;
-        float effectiveProjection[16] = {0};
-        for (int column = 0; column < 4; column++)
-            for (int row = 0; row < 4; row++)
-                for (int axis = 0; axis < 4; axis++)
-                    effectiveProjection[column * 4 + row] += scene[64 + axis * 4 + row] * scene[80 + column * 4 + axis];
-        memcpy(scene + 48, effectiveProjection, sizeof(effectiveProjection));
+        temporal_projection(scene);
         ULONGLONG tick = GetTickCount64();
         g_temporalValid = g_temporalHavePrevious && tick - g_temporalTick < 500;
         float distance2 = 0.0f, direction = 0.0f;
@@ -231,6 +270,7 @@ static void temporal_prepare(ProgRec *program)
                                           cached, scene[140], scene[141], g_sceneJitter[0], g_sceneJitter[1], g_temporalValid);
         g_temporalUniformProgram = 0;
     }
+    if (!strcmp(program->pname, "DeferredFS")) temporal_refresh();
     // Nothing here changes between two draws of the same pass.
     if (g_temporalUniformProgram == g_curProg && g_temporalUniformPost == g_postPresent) return;
     g_temporalUniformProgram = g_curProg;

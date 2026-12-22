@@ -13,7 +13,7 @@ void AU_RecordColumn(ivec3 block, vec2 uv, float page, vec3 tint)
     vec4 sum = vec4(0.0);
     for (int i = 0; i < 16; i++) {
         vec4 texel = textureLod(uTexture, vec3(center + (vec2(i & 3, i >> 2) - 1.5) * 8.0 / atlas, page), 0.0);
-        sum += vec4(texel.rgb, 1.0) * step(0.5, texel.a);
+        sum += vec4(texel.rgb, 1.0) * (texel.a > 0.0 ? 1.0 : 0.0); // the game's own test
     }
     if (sum.a == 0.0) return;
     vec3 rgb = sum.rgb / sum.a * tint;

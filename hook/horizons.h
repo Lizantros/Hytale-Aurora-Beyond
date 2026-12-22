@@ -13,4 +13,3 @@ void hz_capture(unsigned program, int capture, int origin, int frame, const floa
 unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius, int farRadius);
 int hz_compare(unsigned target, int frame, const float *scene, int w, int h, int nearRadius, int farRadius);
 const float *hz_reach(void);
-void hz_mask_sky(void);

@@ -6,12 +6,15 @@
 layout(local_size_x=16, local_size_y=16) in;
 layout(std430,binding=0) buffer Observations { uint live[]; };
 layout(std430,binding=1) buffer Atlas { uint cells[]; };
+// The capture that last saw Hytale draw something in each chunk column of 32x32 blocks.
+layout(std430,binding=6) buffer Native { uint native[]; };
 layout(location=0) uniform int width;
 layout(location=1) uniform int src;
 layout(location=2) uniform int dst;
 layout(location=3) uniform mat4 vp;
 layout(location=7) uniform vec3 eye; // relative to atlas origin
 layout(location=8) uniform sampler2D sceneDepth;
+layout(location=9) uniform ivec2 now; // capture, radius of the native terrain
 
 // Hytale culls hidden chunk sections, so a lower observation does not prove that the old
 // top is gone. It is gone when this frame sees several blocks past the place it was.
@@ -32,6 +35,11 @@ void main() {
         uint seen = live[index], old = cells[index];
         if (seen != 0u && (seen>>16 >= old>>16 || gone(ivec2(x,y),old))) cells[index] = seen;
         live[index] = 0u;
+        // Chunks this far are unloaded: forget them, they load again when the camera returns.
+        ivec2 chunk = ivec2(x,y)>>3;
+        bool far = distance(vec2(chunk)*32.0+16.0,eye.xz) > float(now.y+128);
+        if (far) { if ((x&7) == 0 && (y&7) == 0) native[chunk.y*256+chunk.x] = 0u; }
+        else if (seen != 0u) native[chunk.y*256+chunk.x] = uint(now.x);
         return;
     }
     int i = src + 2*x + 4*y*width;

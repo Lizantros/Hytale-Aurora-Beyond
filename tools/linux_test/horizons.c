@@ -129,7 +129,7 @@ int main(int argc, char **argv)
     glDepthMask(GL_FALSE);
     glColorMaski(0, 1, 0, 1, 0);
     assert(!error());
-    GLuint texture = hz_render(1, scene, 2, 128, 4096);
+    GLuint texture = hz_render(1, scene, 2, 96, 4096);
     assert(texture && !error());
     GLuint cmd[4][4];
     readBuffer(hz.buf[COMMANDS], 0, sizeof cmd, cmd);
@@ -153,14 +153,14 @@ int main(int argc, char **argv)
     assert(!glIsEnabled(GL_DEPTH_TEST));
     clear(depth, 0, GL_RED, GL_FLOAT, &zero);
     finish();
-    assert(hz_render(2, scene, 2, 128, 4096) == texture);
+    assert(hz_render(2, scene, 2, 96, 4096) == texture);
     readBuffer(hz.buf[COMMANDS], 0, sizeof cmd, cmd);
     for (int i = 0; i < 4; i++)
         assert(!cmd[i][1]);
     assert(!error());
     settle();
     hz_select(0);
-    assert(hz_render(3, scene, 2, 128, 4096) == 0);
+    assert(hz_render(3, scene, 2, 96, 4096) == 0);
     hz_select(2);
     load_world(scene + 132);
     settle();
@@ -171,13 +171,13 @@ int main(int argc, char **argv)
     // A lower column behind something nearer: the old top may only be culled, so it stays.
     GLuint lower = (1050u << 16) | 31u;
     glNamedBufferSubData(hz.buf[OBS], CELL * 4, 4, &lower);
-    assert(hz_render(4, scene, 2, 128, 4096));
+    assert(hz_render(4, scene, 2, 96, 4096));
     readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
     assert(sample == input[992]);
     // The same column once the sky shows where the old top was: it is gone.
     clear(depth, 0, GL_RED, GL_FLOAT, &one);
     glNamedBufferSubData(hz.buf[OBS], CELL * 4, 4, &lower);
-    assert(hz_render(40, scene, 2, 128, 4096));
+    assert(hz_render(40, scene, 2, 96, 4096));
     readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
     assert(sample == lower);
     settle();
@@ -185,51 +185,42 @@ int main(int argc, char **argv)
     // The window follows the camera and what stays inside it keeps its place in the world.
     int x = hz.x;
     scene[132] += 1024;
-    assert(hz_render(80, scene, 2, 128, 4096) && hz.moving);
+    assert(hz_render(80, scene, 2, 96, 4096) && hz.moving);
     settle();
     assert(hz.x == x + 1024);
     readBuffer(hz.buf[ATLAS], (CELL - 256) * 4, 4, &sample);
     assert(sample == lower);
     // Far away nothing is known. Coming back restores it from the region files.
     scene[132] += 20000;
-    assert(hz_render(120, scene, 2, 128, 4096));
+    assert(hz_render(120, scene, 2, 96, 4096));
     settle();
     readBuffer(hz.buf[ATLAS], (CELL - 256) * 4, 4, &sample);
     assert(!sample);
     scene[132] -= 21024;
-    assert(hz_render(160, scene, 2, 128, 4096));
+    assert(hz_render(160, scene, 2, 96, 4096));
     settle();
     assert(hz.x == x);
     readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
     assert(sample == lower);
 
-    // The distant terrain takes a depth just in front of the sky and leaves native depth alone.
+    // A chunk near the camera is drawn while Hytale has not shown it, and left to Hytale after.
     {
-        GLuint fbo, z;
-        assert(hz_render(161, scene, 2, 128, 4096));
-        static float d[H][W];
-        glCreateFramebuffers(1, &fbo);
-        glCreateTextures(GL_TEXTURE_2D, 1, &z);
-        glTextureStorage2D(z, 1, GL_DEPTH_COMPONENT24, W, H);
-        glNamedFramebufferTexture(fbo, GL_DEPTH_ATTACHMENT, z, 0);
-        for (int native = 0; native < 2; native++) {
-            float value = native ? 0.5f : 1;
-            clear(z, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &value);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
-            hz_mask_sky();
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            readTexture(z, 0, GL_DEPTH_COMPONENT, GL_FLOAT, sizeof d, d);
-            readTexture(hz.color, 0, GL_RGBA, GL_FLOAT, sizeof pixels, pixels);
-            int covered = 0;
-            for (int i = 0; i < H; i++)
-                for (int j = 0; j < W; j++) {
-                    int distant = pixels[i][j][3] > 0;
-                    covered += distant;
-                    assert(native ? fabsf(d[i][j] - 0.5f) < 1e-6f : distant ? d[i][j] < 1 && d[i][j] > 0.999f : d[i][j] == 1);
-                }
-            assert(covered > 0);
-        }
-        assert(!error());
+        GLuint near = (1050u << 16) | 31u, cells[8] = {near, near, near, near, near, near, near, near};
+        int x = ((int)scene[132] - hz.x) / 4, z = ((int)scene[134] - 64 - hz.z) / 4;
+        glNamedBufferSubData(hz.buf[ATLAS], (z * 2048 + (x & ~7)) * 4, sizeof cells, cells);
+        assert(hz_render(161, scene, 2, 96, 4096));
+        readBuffer(hz.buf[COMMANDS], 0, sizeof cmd, cmd);
+        unsigned before = cmd[0][1];
+        glNamedBufferSubData(hz.buf[OBS], (z * 2048 + x) * 4, 4, &near);
+        assert(hz_render(191, scene, 2, 96, 4096));
+        readBuffer(hz.buf[COMMANDS], 0, sizeof cmd, cmd);
+        printf("near chunk: %u boxes, then %u\n", before, cmd[0][1]);
+        assert(before == cmd[0][1] + 1);
+        for (int i = 0; i < 4; i++) // still loaded when it is out of sight
+            assert(hz_render(221 + 30 * i, scene, 2, 96, 4096));
+        readBuffer(hz.buf[COMMANDS], 0, sizeof cmd, cmd);
+        assert(before == cmd[0][1] + 1 && !error());
+        settle();
     }
 
     // Terrain known without a gap from the native radius to 600 blocks in every direction.
@@ -244,7 +235,7 @@ int main(int argc, char **argv)
             glNamedBufferSubData(hz.buf[OBS], ((cz + i) * 2048 + cx - half) * 4, (2 * half + 1) * 4, rowOf);
         }
         for (int i = 0; i < 200; i++) {
-            assert(hz_render(200 + i, scene, 2, 128, 4096));
+            assert(hz_render(400 + i, scene, 2, 96, 4096));
             finish();
         }
         for (int i = 0; i < HZ_SECTORS; i++)
@@ -266,7 +257,7 @@ int main(int argc, char **argv)
     glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, (GLint *)&bound);
     scene[138] = -1;
     scene[133] = 60;
-    assert(hz_compare(window, 400, scene, CW, CH, 128, 4096));
+    assert(hz_compare(window, 600, scene, CW, CH, 96, 4096));
     assert(!error());
     GLint after = 0, port[4];
     glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, &after);
@@ -299,5 +290,5 @@ int main(int argc, char **argv)
     settle();
     readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
     assert(!sample && !error());
-    puts("PASS: coverage, indirect rendering, GL state, streaming, persistence, hidden tops, compare view, sky depth, reach, terrain edits and isolated slots");
+    puts("PASS: coverage, indirect rendering, GL state, streaming, persistence, hidden tops, compare view, native chunks, reach, terrain edits and isolated slots");
 }

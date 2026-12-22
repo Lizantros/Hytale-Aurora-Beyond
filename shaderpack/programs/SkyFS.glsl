@@ -6,6 +6,7 @@
 #include "SceneData_inc.glsl"
 #include "Fog_inc.glsl"
 #include "AU_Sky.glsl"
+#include "AU_Horizons.glsl"
 #include "AU_VL.glsl"
 #include "AU_Mist.glsl"
 #include "AU_Rainbow.glsl"
@@ -86,6 +87,7 @@ void main()
     // Keep every vertex input active: the game looks up vertTexCoords and fails if it is
     // optimised away.
     if (fragTexCoords.x < -1.0e9 || fragSpherePosition.x < -1.0e9) discard;
+    if (AU_BehindDistantTerrain()) discard;
 
     if (0.0 == uDrawSkySunMoonStars.x) {
         outColor = vec4(uFogBackColor, 1.0);

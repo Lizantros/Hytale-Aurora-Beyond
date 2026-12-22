@@ -10,6 +10,7 @@
 #define uHookCloudCount uCloudsTextureCount
 #include "AU_Clouds.glsl"
 #include "AU_Fog.glsl"
+#include "AU_Horizons.glsl"
 
 in vec3 fragSpherePosition;
 in vec2 fragTexCoords;
@@ -25,6 +26,7 @@ void main()
     // Keep every vertex input active: the game looks up vertTexCoords and fails if it is
     // optimised away.
     if (fragTexCoords.x < -1.0e9 || fragSpherePosition.x < -1.0e9) discard;
+    if (AU_BehindDistantTerrain()) discard;
 
 #if AU_CLOUDS
     vec2 ndc = gl_FragCoord.xy * InvViewportSize * 2.0 - 1.0;
