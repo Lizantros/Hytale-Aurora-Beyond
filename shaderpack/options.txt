@@ -4,7 +4,7 @@
 # "@ Name" creates a category tab. Changes are saved and hot-reloaded.
 
 @ General
-!TAA_INFO | REMINDER/WARNING: | info | 0 | REMINDER/WARNING: Disable TAA in Hytale Graphics settings. It can cause shaking and ghosting. Aurora TAA and NVIDIA DLSS settings are separate.
+!TAA_INFO | In Hytale's own settings | info | 0 | REMINDER/WARNING: Disable TAA in Hytale Graphics settings. It can cause shaking and ghosting. Aurora TAA and NVIDIA DLSS settings are separate.
 AU_MENU_KEY | Menu hotkey | key | 36 | Click or press Right, release held keys, then press a key. Escape cancels. Arrows, PgUp/PgDn and Pause are reserved. Saved across restarts; profiles keep it. Reset restores Home.
 !PACK | Shaders | bool | 1 | Turns the entire Aurora shader pack on or off (same as pressing Pause).
 AU_FAST_LIGHTS | Sparse light lists | bool | 0 | Experimental. Assigns each colored light only to nearby cells to reduce per-pixel light work.
@@ -32,7 +32,7 @@ AU_PERF_OVERLAY_POS | Overlay position | enum 0:Top_left 1:Top_right 2:Bottom_le
 !PERF_LIMIT | Limited by | info | 0 | A best guess at what holds the frame rate back right now: the GPU (busy above 92%), the game's render thread (above 85% of one core), or a frame limit / VSync when neither is busy.
 
 @ Profiles
-!PROFILE_SAVE | Save current settings as... | action | 0 | Enter a name in the field above, then press Enter or click Save name. Existing profiles are never overwritten.
+!PROFILE_SAVE | Save current settings as... | action | 0 | Type a name, then press Enter or click Save. Existing profiles are never overwritten.
 !PROFILE_EXPORT | Export saved profile | action | 0 | Apply a saved custom profile, then export it as a shareable GLSL file in shaderpack/presets/exports. Includes its name and settings. Existing exports are never overwritten.
 !PROFILE_DELETE | Delete saved profile | action | 0 | Apply a custom profile, then delete and confirm within five seconds. Current settings and exports stay. Default and quality presets cannot be deleted.
 !PROFILE | Quality profiles | list | -1 | Click a profile or press Right to apply it. Your Frame Generation, overlay and hotkey settings are preserved.

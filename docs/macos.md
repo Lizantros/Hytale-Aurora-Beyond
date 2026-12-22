@@ -75,7 +75,8 @@ at 0. `SDL_GL_SwapWindow` now advances the counter.
 - The menu draws with Homebrew's cairo, linked weakly: without cairo the game still starts, and
   only the menu is missing.
 - Mac keyboards have no Home or Pause key. **fn+Left** sends Home and opens the menu, and
-  **General → Shaders** does what Pause does elsewhere. Mouse editing uses Ctrl, as on Linux.
+  **General → Shaders** does what Pause does elsewhere. The open menu has the
+  mouse; hold Ctrl to look around, as on Linux.
 
 ## Performance
 

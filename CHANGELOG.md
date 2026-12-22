@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- New menu on Linux and macOS: light floating panels, five round group buttons, one list of categories per group, and preset cards. Settings and saved profiles are unchanged; Windows keeps its panel for now.
+- The mouse works as soon as the menu opens. Hold **Ctrl** to hand the controls back to the game and look around; the menu turns faint meanwhile. Holding Ctrl to click is no longer needed.
+- Every changed setting has a reset arrow, and **Delete** resets the selected one. Settings that need another switch are greyed out and name it.
+- Typing in the menu follows your keyboard layout. The Escape press that closes the menu no longer reaches the game.
+- New performance overlay with gauges for GPU, video memory, render thread and memory.
+
 ## 1.5.5
 
 - DLSS reads the physical window size before configuring scaled frames, including the first frame and after a resize (#26).
