@@ -1233,6 +1233,7 @@ static uint64_t terrainDraws, terrainVertices;
 static int horizonSlot, horizonNear, horizonFar, horizonFrame = -1;
 static GLuint horizonImage;
 #endif
+static unsigned g_draws; // the game's draw calls since the last FPS line
 static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances);
 static void materials_draw_check(void);
 static void materials_use(ProgRec *p);
@@ -1732,6 +1733,7 @@ static int shaft_bind(int w, int h)
 
 static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances)
 {
+    g_draws++;
     if (!p || !p->linked || !p->extrasChecked) return;
     if (terrainRecording && !strcmp(p->pname, "MapChunkFS")) {
         terrainDraws++;
@@ -2998,7 +3000,19 @@ static void profile_frame_marker(void)
     g_fpsFrames++;
     double secs = (double)(now.QuadPart - g_fpsT0.QuadPart) / (double)g_freq.QuadPart;
     if (secs >= 10.0) {
-        logf_("fps %.1f (%.2f ms)", g_fpsFrames / secs, secs * 1000.0 / g_fpsFrames);
+        double cpu = 0;
+#ifndef _WIN32
+        static double lastCpu;
+        struct timespec t;
+        if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) {
+            double total = t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+            cpu = (total - lastCpu) / g_fpsFrames;
+            lastCpu = total;
+        }
+#endif
+        logf_("fps %.1f (%.2f ms), render thread CPU %.2f ms, %u draws", g_fpsFrames / secs,
+              secs * 1000.0 / g_fpsFrames, cpu, g_draws / g_fpsFrames);
+        g_draws = 0;
         g_fpsFrames = 0;
         g_fpsT0 = now;
     }
