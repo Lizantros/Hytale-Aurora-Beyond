@@ -189,12 +189,13 @@ AFG_GL_FUNCS(AFG_GL_DECL)
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) \
     X(vkQueueSubmit) X(vkQueueWaitIdle) \
     X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkDestroyFence) \
-    X(vkCreateSemaphore) X(vkDestroySemaphore) \
+    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkWaitSemaphores) \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) \
     X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) \
     X(vkCreateImageView) X(vkDestroyImageView) \
     X(vkGetMemoryFdKHR) X(vkGetSemaphoreFdKHR) \
-    X(vkCmdPipelineBarrier) X(vkCmdBlitImage) X(vkCmdCopyImage)
+    X(vkCmdPipelineBarrier) X(vkCmdBlitImage) X(vkCmdCopyImage) \
+    X(vkSetLatencySleepModeNV) X(vkLatencySleepNV) X(vkSetLatencyMarkerNV)
 
 #define AFG_VK_DECL(n) static PFN_##n afg_##n;
 AFG_VK_FUNCS(AFG_VK_DECL)
@@ -269,6 +270,7 @@ typedef struct {
     int busy;           // 1 while queued or being displayed by display thread
     int64_t frameNs;    // smoothed game frame interval for pacing
     int64_t submitNs;   // monotonic timestamp of submission
+    uint64_t reflexId;  // VK_NV_low_latency2 presentID for this game frame
 } FgSet;
 
 static AfgLog fg_logger;
@@ -300,6 +302,9 @@ static uint32_t fg_swapCount;
 static VkImage fg_swapImages[FG_MAX_SWAP_IMAGES];
 static VkSemaphore fg_presentSems[FG_MAX_SWAP_IMAGES];
 static VkSemaphore fg_acquireSem;
+static VkSemaphore fg_reflexSem;
+static int fg_reflexReady;
+static uint64_t fg_reflexId;
 
 static VkCommandPool fg_evalPool, fg_dispPool;
 static VkCommandBuffer fg_dispCmd;
@@ -727,7 +732,31 @@ static int fg_create_conversion(void)
 // ----------------------------------------------------------------------------------------
 // Dedicated paced Vulkan display thread
 
-static int fg_present_one(VkImage srcImage, VkSemaphore waitEvalSem)
+static void fg_reflex_marker(uint64_t presentId, VkLatencyMarkerNV marker)
+{
+    if (!fg_reflexReady || !fg_swapchain || !presentId || !afg_vkSetLatencyMarkerNV) return;
+    VkSetLatencyMarkerInfoNV info = {VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV};
+    info.presentID = presentId;
+    info.marker = marker;
+    afg_vkSetLatencyMarkerNV(fg_device, fg_swapchain, &info);
+}
+
+static void fg_reflex_sleep(uint64_t presentId)
+{
+    if (!fg_reflexReady || !fg_swapchain || !fg_reflexSem || !afg_vkLatencySleepNV || !afg_vkWaitSemaphores) return;
+    VkLatencySleepInfoNV sleepInfo = {VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
+    sleepInfo.signalSemaphore = fg_reflexSem;
+    sleepInfo.value = presentId;
+    if (afg_vkLatencySleepNV(fg_device, fg_swapchain, &sleepInfo) == VK_SUCCESS) {
+        VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount = 1;
+        wi.pSemaphores = &fg_reflexSem;
+        wi.pValues = &presentId;
+        afg_vkWaitSemaphores(fg_device, &wi, 50000000ULL);
+    }
+}
+
+static int fg_present_one(VkImage srcImage, VkSemaphore waitEvalSem, uint64_t reflexId, int isReal)
 {
     uint32_t imgIdx = 0;
     VkResult acq = afg_vkAcquireNextImageKHR(fg_device, fg_swapchain, 500000000ULL, fg_acquireSem, VK_NULL_HANDLE, &imgIdx);
@@ -764,7 +793,9 @@ static int fg_present_one(VkImage srcImage, VkSemaphore waitEvalSem)
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &fg_presentSems[imgIdx];
     pi.swapchainCount = 1; pi.pSwapchains = &fg_swapchain; pi.pImageIndices = &imgIdx;
+    fg_reflex_marker(reflexId, isReal ? VK_LATENCY_MARKER_PRESENT_START_NV : VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV);
     VkResult pr = (sr == VK_SUCCESS) ? afg_vkQueuePresentKHR(fg_presentQueue, &pi) : sr;
+    fg_reflex_marker(reflexId, isReal ? VK_LATENCY_MARKER_PRESENT_END_NV : VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV);
     if (fg_sharedQueue) pthread_mutex_unlock(&fg_queueMu);
 
     if (pr == VK_ERROR_OUT_OF_DATE_KHR) { fg_dispSwapLost = 1; return 0; }
@@ -816,7 +847,7 @@ static void *fg_display_main(void *unused)
                 if (!queued) fg_sleep_until(dueNs);
             }
             VkImage src = (i < set->count) ? set->interp[i].image : set->real.image;
-            if (!fg_present_one(src, i == 0 ? set->readySem : VK_NULL_HANDLE)) break;
+            if (!fg_present_one(src, i == 0 ? set->readySem : VK_NULL_HANDLE, set->reflexId, i == set->count)) break;
         }
 
         // Wait for the display command buffer before releasing the set back to the render thread.
@@ -1226,6 +1257,17 @@ int afg_init(AfgLog log, AfgGetProc getProc, const wchar_t *runtimeDirectory, Af
     VkSemaphoreCreateInfo asci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     if (!fg_vk_ok(afg_vkCreateSemaphore(fg_device, &asci, NULL, &fg_acquireSem), "create acquire sem")) return 0;
 
+    if (afg_vkSetLatencySleepModeNV && afg_vkLatencySleepNV && afg_vkSetLatencyMarkerNV && afg_vkWaitSemaphores) {
+        VkSemaphoreTypeCreateInfo tci = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        tci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        tci.initialValue = 0;
+        VkSemaphoreCreateInfo rsci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &tci};
+        if (afg_vkCreateSemaphore(fg_device, &rsci, NULL, &fg_reflexSem) == VK_SUCCESS) {
+            fg_reflexReady = 1;
+            FG_LOG("framegen: NVIDIA Reflex (VK_NV_low_latency2) ready");
+        }
+    }
+
     if (!fg_shared_semaphore(&fg_glReady, &fg_glReadyName) ||
         !fg_shared_semaphore(&fg_vkReady, &fg_vkReadyName) ||
         !fg_create_conversion()) return 0;
@@ -1275,7 +1317,9 @@ int afg_configure(int renderWidth, int renderHeight, int outputWidth, int output
     if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
     if (imgCount > FG_MAX_SWAP_IMAGES) imgCount = FG_MAX_SWAP_IMAGES;
 
-    VkSwapchainCreateInfoKHR sci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    VkSwapchainLatencyCreateInfoNV latCreate = {VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV};
+    latCreate.latencyModeEnable = VK_TRUE;
+    VkSwapchainCreateInfoKHR sci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, fg_reflexReady ? &latCreate : NULL};
     sci.surface = fg_surface;
     sci.minImageCount = imgCount;
     sci.imageFormat = chosen.format;
@@ -1291,6 +1335,17 @@ int afg_configure(int renderWidth, int renderHeight, int outputWidth, int output
     sci.presentMode = presentMode;
     sci.clipped = VK_TRUE;
     if (!fg_vk_ok(afg_vkCreateSwapchainKHR(fg_device, &sci, NULL, &fg_swapchain), "create FG swapchain")) return 0;
+    if (fg_reflexReady) {
+        VkLatencySleepModeInfoNV mode = {VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV};
+        mode.lowLatencyMode = VK_TRUE;
+        mode.lowLatencyBoost = VK_TRUE;
+        mode.minimumIntervalUs = 0;
+        VkResult lr = afg_vkSetLatencySleepModeNV(fg_device, fg_swapchain, &mode);
+        if (lr != VK_SUCCESS) {
+            FG_LOG("framegen: Reflex vkSetLatencySleepModeNV failed (%d); continuing without Reflex", (int)lr);
+            fg_reflexReady = 0;
+        }
+    }
 
     fg_swapCount = FG_MAX_SWAP_IMAGES;
     if (!fg_vk_ok(afg_vkGetSwapchainImagesKHR(fg_device, fg_swapchain, &fg_swapCount, fg_swapImages), "get swapchain images")) {
@@ -1478,6 +1533,11 @@ int afg_present(unsigned frameIndex, const float *scene, const float *previous, 
     unsigned wantCount = generatedFrames > 0 ? (unsigned)generatedFrames : 1;
     if (wantCount > fg_maxGenerated) wantCount = fg_maxGenerated;
 
+    uint64_t reflexId = ++fg_reflexId;
+    fg_reflex_sleep(reflexId);
+    fg_reflex_marker(reflexId, VK_LATENCY_MARKER_SIMULATION_START_NV);
+    fg_reflex_marker(reflexId, VK_LATENCY_MARKER_SIMULATION_END_NV);
+
     // Capture final backbuffer (with HUD + Aurora menu) and signal GL -> Vulkan.
     afg_wait();
     fg_capture_window(&fg_images[FG_IMG_BACKBUFFER]);
@@ -1634,14 +1694,18 @@ int afg_present(unsigned frameIndex, const float *scene, const float *previous, 
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSemaphore sigSems[2] = {fg_vkReady, set->readySem};
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    VkLatencySubmissionPresentIdNV latSub = {VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV};
+    latSub.presentID = reflexId;
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, fg_reflexReady ? &latSub : NULL};
     si.waitSemaphoreCount = 1; si.pWaitSemaphores = &fg_glReady; si.pWaitDstStageMask = &waitStage;
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
     si.signalSemaphoreCount = 2; si.pSignalSemaphores = sigSems;
 
+    fg_reflex_marker(reflexId, VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
     if (fg_sharedQueue) pthread_mutex_lock(&fg_queueMu);
     VkResult sr = afg_vkQueueSubmit(fg_queue, 1, &si, set->evalFence);
     if (fg_sharedQueue) pthread_mutex_unlock(&fg_queueMu);
+    fg_reflex_marker(reflexId, VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
     if (!fg_vk_ok(sr, "submit FG evaluate")) return 0;
 
     int64_t nowNs = fg_now_ns();
@@ -1658,6 +1722,7 @@ int afg_present(unsigned frameIndex, const float *scene, const float *previous, 
     set->count = actualGenerated;
     set->frameNs = fg_smoothFrameNs ? fg_smoothFrameNs : 16666667LL;
     set->submitNs = nowNs;
+    set->reflexId = reflexId;
     set->busy = 1;
     fg_dispQueue[fg_dispTail] = setIdx;
     fg_dispTail = (fg_dispTail + 1) % FG_SETS;
@@ -1669,7 +1734,7 @@ int afg_present(unsigned frameIndex, const float *scene, const float *previous, 
     fg_inputsCaptured = fg_hudCaptured = 0;
     fg_presentedFrames = (unsigned)(actualGenerated + 1);
     if (fg_presentedFrames > 1)
-        snprintf(fg_statusText, sizeof(fg_statusText), "%ux active (NGX)", fg_presentedFrames);
+        snprintf(fg_statusText, sizeof(fg_statusText), fg_reflexReady ? "%ux active (NGX + Reflex)" : "%ux active (NGX)", fg_presentedFrames);
     else
         snprintf(fg_statusText, sizeof(fg_statusText), "Warming / suspended");
     return 1;
@@ -1692,6 +1757,7 @@ void afg_shutdown(void)
         if (fg_glReady) afg_vkDestroySemaphore(fg_device, fg_glReady, NULL);
         if (fg_vkReady) afg_vkDestroySemaphore(fg_device, fg_vkReady, NULL);
         if (fg_acquireSem) afg_vkDestroySemaphore(fg_device, fg_acquireSem, NULL);
+        if (fg_reflexSem) afg_vkDestroySemaphore(fg_device, fg_reflexSem, NULL);
         if (fg_dispFence) afg_vkDestroyFence(fg_device, fg_dispFence, NULL);
         for (int s = 0; s < FG_SETS; s++) {
             if (fg_sets[s].evalFence) afg_vkDestroyFence(fg_device, fg_sets[s].evalFence, NULL);
@@ -1714,7 +1780,9 @@ void afg_shutdown(void)
     fg_x11_shutdown();
     fg_device = VK_NULL_HANDLE; fg_instance = VK_NULL_HANDLE; fg_surface = VK_NULL_HANDLE;
     fg_phys = VK_NULL_HANDLE; fg_evalPool = fg_dispPool = VK_NULL_HANDLE;
-    fg_glReady = fg_vkReady = fg_acquireSem = VK_NULL_HANDLE;
+    fg_glReady = fg_vkReady = fg_acquireSem = fg_reflexSem = VK_NULL_HANDLE;
+    fg_reflexReady = 0;
+    fg_reflexId = 0;
     fg_dispFence = VK_NULL_HANDLE;
     fg_glReadyName = fg_vkReadyName = fg_convProg = fg_convVao = fg_copyFbo = fg_inputFbo = 0;
     fg_initialized = fg_ready = fg_ngxReady = fg_backend = 0;
