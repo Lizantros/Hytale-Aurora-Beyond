@@ -22,7 +22,7 @@ static char *load(const char *name, size_t *size)
                 "uniform sampler2DArray uTexture;\n%s\n"
                 "void main(){gl_Position=vec4(0,0,0,1); if(uHookCapture==0)return;"
                 "int y=gl_VertexID==0 ? 65 : 37;"
-                "AU_RecordColumn(ivec3(-128,y,-192),vec2(0.1),0.0,vec3(1,0,0));}",
+                "AU_RecordColumn(ivec3(-128,y,-192),vec2(0.1),vec2(1),0.0,vec3(1,0,0));}",
                 capture);
         free(capture);
         return source;

@@ -12,7 +12,7 @@
         ivec3 block = ivec3(floor(uModelMatrix[3].xyz + CameraPosition + 0.5))
             + ivec3(vertDoubleSidedAndBlockId & 31, (vertDoubleSidedAndBlockId >> 5) & 31,
                     (vertDoubleSidedAndBlockId >> 10) & 31);
-        AU_RecordColumn(block, fragTexCoords, fragAtlasPages.x, tintColor);
+        AU_RecordColumn(block, fragTexCoords, unpackTexCoordBias(vertTexCoords.xy), fragAtlasPages.x, tintColor);
     }
 #endif
 #if AU_VOXEL_WORLD && !ALPHA_BLEND && !USE_SCENE_DATA_OVERRIDE
