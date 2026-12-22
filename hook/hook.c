@@ -421,9 +421,9 @@ static char *build_override(const char *orig, int idx)
         str_add(&out, orig, n); // just the #version line
     }
     str_cstr(&out, "#define HYTALE_SHADERPACK 1\n");
-#ifdef __APPLE__
-    // Apple's compiler rejects #extension after any code, and the pack's additions come before the
-    // game's own directives. All of them are ": enable", so hoisting them out of #if blocks is safe.
+    // Mesa (Intel, AMD) and Apple reject #extension after any code, and the pack's additions come before
+    // the game's own directives. Without this the terrain, model and particle overrides all fail there. Every
+    // directive is ": enable", so hoisting it out of an #if block is safe.
     Str body = {0};
     expand(&body, main, 0);
     for (char *line = body.p; line && *line; ) {
@@ -438,9 +438,6 @@ static char *build_override(const char *orig, int idx)
     }
     if (body.n) str_add(&out, body.p, body.n);
     free(body.p);
-#else
-    expand(&out, main, 0);
-#endif
     free(main);
     return out.p;
 }
