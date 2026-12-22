@@ -132,6 +132,7 @@ typedef unsigned long long GLuint64;
     X(void, GenTextures, (GLsizei, GLuint *)) \
     X(void, DeleteTextures, (GLsizei, const GLuint *)) \
     X(void, BindTexture, (GLenum, GLuint)) \
+    X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
     X(void, TexParameteri, (GLenum, GLenum, GLint)) \
     X(void, ActiveTexture, (GLenum)) \
     X(void, BindSampler, (GLuint, GLuint)) \
@@ -314,6 +315,7 @@ static GLuint fg_glReadyName, fg_vkReadyName;
 static GLuint fg_convProg, fg_convVao, fg_copyFbo, fg_inputFbo;
 
 static FgImage fg_images[FG_IMG_COUNT];
+static GLuint fg_rawTex[3]; // Pure GL staging textures for AFG_COLOR/DEPTH/MOTION when DLSS SR is off (avoids read-write feedback loop)
 static FgSet fg_sets[FG_SETS];
 static NVSDK_NGX_Parameter *fg_params;
 static NVSDK_NGX_Handle *fg_feature;
@@ -876,6 +878,22 @@ static void fg_stop_display_thread(void)
 // ----------------------------------------------------------------------------------------
 // Swapchain & per-resolution resources
 
+static GLuint fg_create_raw_gl_tex(int w, int h, GLenum internalFmt, GLenum fmt, GLenum type)
+{
+    GLint prev = 0;
+    afg_glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+    GLuint tex = 0;
+    afg_glGenTextures(1, &tex);
+    afg_glBindTexture(GL_TEXTURE_2D, tex);
+    afg_glTexImage2D(GL_TEXTURE_2D, 0, (GLint)internalFmt, w, h, 0, fmt, type, NULL);
+    afg_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    afg_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    afg_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812f);
+    afg_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812f);
+    afg_glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
+    return tex;
+}
+
 static void fg_release_sized(void)
 {
     fg_stop_display_thread();
@@ -885,6 +903,9 @@ static void fg_release_sized(void)
         afg_vkDeviceWaitIdle(fg_device);
         if (fg_sharedQueue) pthread_mutex_unlock(&fg_queueMu);
         if (fg_feature) { fg_ngxReleaseFeature(fg_feature); fg_feature = NULL; }
+        for (int i = 0; i < 3; i++) {
+            if (fg_rawTex[i]) { afg_glDeleteTextures(1, &fg_rawTex[i]); fg_rawTex[i] = 0; }
+        }
         for (int i = 0; i < FG_IMG_COUNT; i++) fg_destroy_image(&fg_images[i]);
         for (int s = 0; s < FG_SETS; s++) {
             for (int k = 0; k < FG_MAX_GENERATED; k++) fg_destroy_image(&fg_sets[s].interp[k]);
@@ -912,8 +933,12 @@ static int fg_transition_all_general(void)
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     afg_vkBeginCommandBuffer(cb, &bi);
-    for (int i = 0; i < FG_IMG_COUNT; i++)
-        if (fg_images[i].image) fg_barrier(cb, fg_images[i].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
+    for (int i = 0; i < FG_IMG_COUNT; i++) {
+        if (!fg_images[i].image) continue;
+        fg_barrier(cb, fg_images[i].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
+        if (fg_images[i].texture)
+            fg_barrier(cb, fg_images[i].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, fg_queueFamily, VK_QUEUE_FAMILY_EXTERNAL);
+    }
     for (int s = 0; s < FG_SETS; s++) {
         if (fg_sets[s].real.image) fg_barrier(cb, fg_sets[s].real.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
         for (int k = 0; k < FG_MAX_GENERATED; k++)
@@ -1367,6 +1392,9 @@ int afg_configure(int renderWidth, int renderHeight, int outputWidth, int output
         !fg_create_image(&fg_images[FG_IMG_HUDLESS_TOP], outputWidth, outputHeight, fg_swapFormat, 0)) {
         fg_release_sized(); return 0;
     }
+    fg_rawTex[AFG_COLOR] = fg_create_raw_gl_tex(renderWidth, renderHeight, GL_RGBA16F, 0x1908 /* GL_RGBA */, 0x1406 /* GL_FLOAT */);
+    fg_rawTex[AFG_DEPTH] = fg_create_raw_gl_tex(renderWidth, renderHeight, GL_R32F, 0x1903 /* GL_RED */, 0x1406 /* GL_FLOAT */);
+    fg_rawTex[AFG_MOTION] = fg_create_raw_gl_tex(renderWidth, renderHeight, GL_RG16F, 0x8227 /* GL_RG */, 0x1406 /* GL_FLOAT */);
     for (int s = 0; s < FG_SETS; s++) {
         if (!fg_create_image(&fg_sets[s].real, outputWidth, outputHeight, fg_swapFormat, 0)) { fg_release_sized(); return 0; }
         for (unsigned k = 0; k < fg_maxGenerated; k++) {
@@ -1415,10 +1443,7 @@ void afg_wait(void)
 
 unsigned afg_texture(int input)
 {
-    if (input == AFG_COLOR) return fg_images[FG_IMG_COLOR].texture;
-    if (input == AFG_DEPTH) return fg_images[FG_IMG_DEPTH].texture;
-    if (input == AFG_MOTION) return fg_images[FG_IMG_MOTION].texture;
-    return 0;
+    return (input >= AFG_COLOR && input <= AFG_MOTION) ? fg_rawTex[input] : 0;
 }
 
 int afg_capture_inputs(unsigned depth, unsigned motion, int linearDepth, const float *projection)
