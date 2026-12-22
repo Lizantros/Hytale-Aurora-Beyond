@@ -1238,6 +1238,10 @@ static int horizonSlot, horizonNear, horizonFar, horizonFrame = -1;
 static int horizonCompare; // Ctrl+F9 view
 static GLuint horizonImage;
 #endif
+#if AU_HAS_HORIZONS
+static int g_frame, g_meshDump;
+static void mesh_dump_draw(ProgRec *p, GLsizei count, GLenum type, const void *indices, const float *scene);
+#endif
 static unsigned g_draws; // the game's draw calls since the last FPS line
 static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances);
 static void materials_draw_check(void);
@@ -1267,6 +1271,10 @@ AU_GL_EXPORT void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum typ
 {
     ProgRec *program = g_curProg ? prog_rec(g_curProg, 0) : NULL;
     if (program) temporal_prepare(program);
+#if AU_HAS_HORIZONS
+    if (g_meshDump && program && program->linked)
+        mesh_dump_draw(program, count, type, indices, g_temporalFrame == g_frame ? g_temporalScene : NULL);
+#endif
     terrain_draw(program,count,1);
     share_draw_capture();
     if (g_matProgRec) materials_draw_check();
@@ -1751,6 +1759,10 @@ static int horizon_native(const float *scene)
     return radius;
 }
 
+#endif
+
+#if AU_HAS_HORIZONS
+#include "mesh_dump.h"
 #endif
 
 static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances)
@@ -3226,6 +3238,14 @@ static void do_reload(void)
             logf_("PROFILE begin %d", g_profRemaining);
         }
     }
+#if AU_HAS_HORIZONS
+    if (pack_flag("programs\\_meshdump")) {
+        wchar_t path[MAX_PATH];
+        pack_path(path, "programs\\_meshdump");
+        DeleteFileW(path);
+        if (!g_meshDump) { g_meshDump = 1; g_meshDumpFrame = g_frame; }
+    }
+#endif
     if (pack_flag("programs\\_trace")) {
         wchar_t path[MAX_PATH];
         pack_path(path, "programs\\_trace");
