@@ -425,6 +425,9 @@ static int fg_wayland_init(void *wlDisplay, void *wlParentSurface)
     static const WlRegistryListener listener = {wl_on_global, wl_on_global_remove};
     fg_wl_add_listener(registry, (void (**)(void))&listener, NULL);
     fg_wl_roundtrip_queue(wlDisplay, queue);
+    // Detach bound globals from the temporary queue before destroying it.
+    if (fg_wlCompositor) fg_wl_set_queue(fg_wlCompositor, NULL);
+    if (fg_wlSubcompositor) fg_wl_set_queue(fg_wlSubcompositor, NULL);
     fg_wl_proxy_destroy(registry);
     fg_wl_destroy_queue(queue);
 
