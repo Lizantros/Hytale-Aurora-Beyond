@@ -8,6 +8,8 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #include "horizons.h"
 
 __attribute__((used)) static const char marker[] = "AURORA_HORIZONS_V1";
@@ -16,11 +18,12 @@ enum { BASE = 2048 * 2048, WORDS = BASE + BASE / 4 + BASE / 16 + BASE / 64, BYTE
 enum { OBS, ATLAS, COVERAGE, COMMANDS, MESH, SNAPSHOT, NBUF };
 static struct {
     int legacyGLSL, slot, available, loaded, x, z, width, height, lastCapture, lastSave, lastRender;
+    int moving, nextX, nextZ; // the atlas window is being moved: captures wait
     GLuint buf[NBUF], capture, vao, fbo, color, depth;
     GLuint reduce, coverage, mesh, terrain;
     void *mapped;
     GLsync pending;
-    char directory[4096], path[4200];
+    char directory[4096];
     void (*log)(const char *, ...);
     char *(*read)(const char *, size_t *);
 } hz;
@@ -229,7 +232,7 @@ void hz_setup(HzProc (*get)(const char *), char *(*read)(const char *, size_t *)
     const int sizes[NBUF] = {BYTES, WORDS * 4, 128 * 128 * 4, 64, 4 * 65536 * 16, BYTES};
     for (int i = 0; i < NBUF; i++) {
         GLbitfield flags =
-            i == SNAPSHOT ? GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT : GL_DYNAMIC_STORAGE_BIT;
+            i == SNAPSHOT ? GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT : GL_DYNAMIC_STORAGE_BIT;
         glNamedBufferStorage(hz.buf[i], sizes[i], NULL, flags);
         GLint allocated = 0;
         glGetNamedBufferParameteriv(hz.buf[i], GL_BUFFER_SIZE, &allocated);
@@ -239,7 +242,7 @@ void hz_setup(HzProc (*get)(const char *), char *(*read)(const char *, size_t *)
         }
     }
     hz.mapped = glMapNamedBufferRange(hz.buf[SNAPSHOT], 0, BYTES,
-                                      GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+                                      GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
     if (!hz.mapped)
         return;
     glCreateTextures(GL_TEXTURE_BUFFER, 1, &hz.capture);
@@ -255,85 +258,195 @@ void hz_setup(HzProc (*get)(const char *), char *(*read)(const char *, size_t *)
     log("horizons: GPU terrain pipeline ready");
 }
 
+// The atlas is a window of 8x8 regions over the world. Regions are the files of a slot's
+// folder, so the window follows the camera. A worker does all file access: it saves the
+// window in the mapped buffer, then replaces it there with the next one.
+enum { SIDE = 256, WINDOW = 8, CELLS = SIDE * SIDE, REGION = SIDE * 4 };
 typedef struct {
-    uint32_t magic, version;
-    int32_t x, z;
-    uint32_t data[BASE];
-} Snapshot;
-static pthread_t writer;
-static int writing;
-static Snapshot *save;
-static char savePath[4200];
+    uint32_t magic, version, cells[CELLS];
+} Region;
+static struct {
+    int x, z, nextX, nextZ, store, load, fresh;
+    char path[4200];
+} job;
+static pthread_t worker;
+static int working, workDone;
+static uint64_t savedHash[WINDOW * WINDOW];
 
-static void *write_snapshot(void *unused)
+static uint32_t *region_row(int region, int row)
 {
-    (void)unused;
-    char temp[4220];
-    snprintf(temp, sizeof temp, "%s.XXXXXX", savePath);
-    int fd = mkstemp(temp);
-    if (fd >= 0) {
-        FILE *f = fdopen(fd, "wb");
-        if (f) {
-            int ok = fwrite(save, sizeof *save, 1, f) == 1;
-            if (fclose(f) == 0 && ok)
-                ok = rename(temp, savePath) == 0;
-            else
-                ok = 0;
-            if (!ok)
-                unlink(temp);
-        } else {
-            close(fd);
-            unlink(temp);
+    return (uint32_t *)hz.mapped + (region / WINDOW * SIDE + row) * 2048 + region % WINDOW * SIDE;
+}
+
+static void region_path(char *out, size_t size, int x, int z, int region)
+{
+    snprintf(out, size, "%s/r.%d.%d.bin", job.path, x / REGION + region % WINDOW, z / REGION + region / WINDOW);
+}
+
+static void store_region(int region, Region *r)
+{
+    uint64_t hash = 1469598103934665603ull;
+    uint32_t any = 0;
+    for (int row = 0; row < SIDE; row++) {
+        memcpy(r->cells + row * SIDE, region_row(region, row), SIDE * 4);
+        for (int i = row * SIDE; i < (row + 1) * SIDE; i++) {
+            any |= r->cells[i];
+            hash = (hash ^ r->cells[i]) * 1099511628211ull;
         }
     }
-    free(save);
+    if (!any || hash == savedHash[region])
+        return;
+    r->magic = 0x4155485a;
+    r->version = 2;
+    char path[4300], temp[4320];
+    region_path(path, sizeof path, job.x, job.z, region);
+    snprintf(temp, sizeof temp, "%s.XXXXXX", path);
+    int fd = mkstemp(temp);
+    if (fd < 0)
+        return;
+    FILE *f = fdopen(fd, "wb");
+    int ok = f && fwrite(r, sizeof *r, 1, f) == 1;
+    if (f)
+        ok = fclose(f) == 0 && ok;
+    else
+        close(fd);
+    if (ok && rename(temp, path) == 0)
+        savedHash[region] = hash;
+    else
+        unlink(temp);
+}
+
+static void load_region(int region, Region *r)
+{
+    char path[4300];
+    region_path(path, sizeof path, job.nextX, job.nextZ, region);
+    FILE *f = fopen(path, "rb");
+    int ok = f && fread(r, sizeof *r, 1, f) == 1 && fgetc(f) == EOF && r->magic == 0x4155485a && r->version == 2;
+    if (f)
+        fclose(f);
+    for (int row = 0; row < SIDE; row++) {
+        if (ok)
+            memcpy(region_row(region, row), r->cells + row * SIDE, SIDE * 4);
+        else
+            memset(region_row(region, row), 0, SIDE * 4);
+    }
+}
+
+// The session slot starts empty: drop the region files an earlier session left.
+static void clear_session(void)
+{
+    DIR *d = opendir(job.path);
+    if (!d)
+        return;
+    for (struct dirent *e; (e = readdir(d));) {
+        int x, z, end = 0;
+        char path[4600];
+        if (sscanf(e->d_name, "r.%d.%d.bin%n", &x, &z, &end) != 2 || !end || e->d_name[end])
+            continue;
+        snprintf(path, sizeof path, "%s/%s", job.path, e->d_name);
+        unlink(path);
+    }
+    closedir(d);
+}
+
+static void *stream(void *unused)
+{
+    (void)unused;
+    Region *r = malloc(sizeof *r);
+    mkdir(job.path, 0755);
+    if (job.fresh)
+        clear_session();
+    if (r && job.store)
+        for (int i = 0; i < WINDOW * WINDOW; i++)
+            store_region(i, r);
+    if (job.load) {
+        memset(savedHash, 0, sizeof savedHash);
+        if (r)
+            for (int i = 0; i < WINDOW * WINDOW; i++)
+                load_region(i, r);
+        else
+            memset(hz.mapped, 0, BYTES);
+    }
+    free(r);
+    __atomic_store_n(&workDone, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
-static void poll_save(void)
+static void start_worker(int store, int load, int fresh)
 {
-    if (!hz.pending)
-        return;
-    GLenum state = glClientWaitSync(hz.pending, 0, 0);
-    if (state == GL_TIMEOUT_EXPIRED)
-        return;
-    glDeleteSync(hz.pending);
-    hz.pending = NULL;
-    if (state == GL_WAIT_FAILED)
-        return;
-    if (writing) {
-        pthread_join(writer, NULL);
-        writing = 0;
+    job.x = hz.x;
+    job.z = hz.z;
+    job.nextX = hz.nextX;
+    job.nextZ = hz.nextZ;
+    job.store = store;
+    job.load = load;
+    job.fresh = fresh;
+    snprintf(job.path, sizeof job.path, "%s/../horizons-%d", hz.directory, hz.slot);
+    workDone = 0;
+    working = 1;
+    if (pthread_create(&worker, NULL, stream, NULL)) {
+        working = 0;
+        hz.moving = 0;
+        hz.log("horizons: cannot start the streaming thread");
     }
-    save = malloc(sizeof *save);
-    if (!save)
+}
+
+// Copies the atlas for the worker. Nothing may write the mapped buffer until it is done.
+static void snapshot(int frame)
+{
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glCopyNamedBufferSubData(hz.buf[ATLAS], hz.buf[SNAPSHOT], 0, 0, BYTES);
+    hz.pending = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    hz.lastSave = frame;
+}
+
+static void poll_stream(GLuint64 wait)
+{
+    if (hz.pending) {
+        GLenum state = glClientWaitSync(hz.pending, wait ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, wait);
+        if (state == GL_TIMEOUT_EXPIRED)
+            return;
+        glDeleteSync(hz.pending);
+        hz.pending = NULL;
+        if (state == GL_WAIT_FAILED) {
+            hz.moving = 0;
+            return;
+        }
+        start_worker(1, hz.moving, 0);
+    }
+    if (!working || (!wait && !__atomic_load_n(&workDone, __ATOMIC_ACQUIRE)))
         return;
-    save->magic = 0x4155485a;
-    save->version = 1;
-    save->x = hz.x;
-    save->z = hz.z;
-    memcpy(save->data, hz.mapped, BYTES);
-    strcpy(savePath, hz.path);
-    if (!pthread_create(&writer, NULL, write_snapshot, NULL))
-        writing = 1;
-    else
-        free(save);
+    pthread_join(worker, NULL);
+    working = 0;
+    if (!hz.moving)
+        return;
+    hz.moving = 0;
+    hz.x = hz.nextX;
+    hz.z = hz.nextZ;
+    glCopyNamedBufferSubData(hz.buf[SNAPSHOT], hz.buf[ATLAS], 0, 0, BYTES);
+    hz.lastCapture = -1; // rebuild the coarser levels now
+    hz.log("horizons: slot %d origin %d,%d", hz.slot, hz.x, hz.z);
 }
 
 void hz_select(int slot)
 {
     if (slot == hz.slot)
         return;
-    if (hz.pending) {
-        glDeleteSync(hz.pending);
+    if (hz.loaded) {
+        poll_stream(1000000000);
+        if (hz.slot >= 2 && !hz.pending && !working) {
+            snapshot(0);
+            poll_stream(1000000000);
+        }
+        if (hz.pending)
+            glDeleteSync(hz.pending);
         hz.pending = NULL;
-    }
-    if (writing) {
-        pthread_join(writer, NULL);
-        writing = 0;
+        if (working)
+            pthread_join(worker, NULL);
+        working = 0;
     }
     hz.slot = slot;
-    hz.loaded = 0;
+    hz.loaded = hz.moving = 0;
     hz.lastCapture = hz.lastSave = hz.lastRender = -1;
 }
 
@@ -343,44 +456,49 @@ static void clear_buffer(int index)
     glClearNamedBufferData(hz.buf[index], GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
 }
 
+static int window_origin(float eye)
+{
+    return (int)floorf((eye + REGION / 2) / REGION) * REGION - 4096;
+}
+
 static void load_world(const float *eye)
 {
-    hz.x = (int)floorf(eye[0] / 32) * 32 - 4096;
-    hz.z = (int)floorf(eye[2] / 32) * 32 - 4096;
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     clear_buffer(OBS);
     clear_buffer(ATLAS);
-    if (hz.slot >= 2) {
-        snprintf(hz.path, sizeof hz.path, "%s/../horizons-%d.bin", hz.directory, hz.slot);
-        FILE *f = fopen(hz.path, "rb");
-        if (f) {
-            Snapshot *s = malloc(sizeof *s);
-            if (s && fread(s, sizeof *s, 1, f) == 1 && fgetc(f) == EOF && s->magic == 0x4155485a &&
-                s->version == 1 && s->x % 32 == 0 && s->z % 32 == 0 && llabs((long long)s->x / 32) < 1000000 &&
-                llabs((long long)s->z / 32) < 1000000) {
-                hz.x = s->x;
-                hz.z = s->z;
-                glNamedBufferSubData(hz.buf[ATLAS], 0, BYTES, s->data);
-                hz.log("horizons: restored world %d", hz.slot);
-            }
-            free(s);
-            fclose(f);
-        }
-    }
-    hz.loaded = 1;
-    hz.log("horizons: slot %d origin %d,%d", hz.slot, hz.x, hz.z);
+    hz.x = hz.nextX = window_origin(eye[0]);
+    hz.z = hz.nextZ = window_origin(eye[2]);
+    hz.loaded = hz.moving = 1;
+    start_worker(0, 1, hz.slot == 1);
+}
+
+// Moves the window once the camera is well past the centre, so that standing on a region
+// border does not move it back and forth.
+static void follow(const float *eye, int frame)
+{
+    if (hz.moving || hz.pending || working)
+        return;
+    if (fabsf(eye[0] - (hz.x + 4096)) <= 640 && fabsf(eye[2] - (hz.z + 4096)) <= 640)
+        return;
+    hz.nextX = window_origin(eye[0]);
+    hz.nextZ = window_origin(eye[2]);
+    hz.moving = 1;
+    snapshot(frame);
 }
 
 void hz_capture(GLuint p, int capture, int origin, int frame, const float *scene)
 {
     if (hz.available != 1)
         return;
-    int active = hz.slot && scene && (hz.lastCapture < 0 || frame - hz.lastCapture >= 30);
+    int active = hz.slot && scene && !hz.moving && (hz.lastCapture < 0 || frame - hz.lastCapture >= 30);
     glProgramUniform1i(p, capture, active);
     if (!active)
         return;
-    if (!hz.loaded)
+    if (!hz.loaded) {
         load_world(scene + 132);
+        glProgramUniform1i(p, capture, 0);
+        return;
+    }
     glBindImageTexture(HZ_IMAGE_UNIT, hz.capture, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
     glProgramUniform2i(p, origin, hz.x, hz.z);
 }
@@ -405,9 +523,12 @@ static int resize(int w, int h)
     return 1;
 }
 
-static void update_atlas(int frame)
+static void update_atlas(int frame, const float *scene, int depthUnit)
 {
     glUseProgram(hz.reduce);
+    glUniformMatrix4fv(3, 1, GL_FALSE, scene + 64);
+    glUniform3f(7, scene[132] - hz.x, scene[133], scene[134] - hz.z);
+    glUniform1i(8, depthUnit);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     int src = 0, dst = 0;
     for (int w = 2048; w >= 256; w /= 2) {
@@ -420,12 +541,8 @@ static void update_atlas(int frame)
         dst += w * w;
     }
     hz.lastCapture = frame;
-    if (hz.slot >= 2 && !hz.pending && (hz.lastSave < 0 || frame - hz.lastSave >= 600)) {
-        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-        glCopyNamedBufferSubData(hz.buf[ATLAS], hz.buf[SNAPSHOT], 0, 0, BYTES);
-        hz.pending = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-        hz.lastSave = frame;
-    }
+    if (hz.slot >= 2 && !hz.pending && !working && (hz.lastSave < 0 || frame - hz.lastSave >= 600))
+        snapshot(frame);
 }
 
 unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius, int farRadius)
@@ -447,7 +564,7 @@ unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius,
     if (hz.lastRender == frame)
         return hz.color;
     hz.lastRender = frame;
-    poll_save();
+    poll_stream(0);
     GLint prev, vao, framebuffer, indirect, ssbo, indexed[5], func;
     GLint64 starts[5], sizes[5];
     GLboolean depthMask, mask[4];
@@ -467,8 +584,11 @@ unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius,
         glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, i, &sizes[i]);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, hz.buf[i]);
     }
-    if (hz.lastCapture < 0 || frame - hz.lastCapture >= 30)
-        update_atlas(frame);
+    if (!hz.moving) {
+        if (hz.lastCapture < 0 || frame - hz.lastCapture >= 30)
+            update_atlas(frame, scene, depthUnit);
+        follow(scene + 132, frame);
+    }
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     clear_buffer(COVERAGE);
     glUseProgram(hz.coverage);

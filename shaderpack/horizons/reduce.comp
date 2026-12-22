@@ -9,13 +9,28 @@ layout(std430,binding=1) buffer Atlas { uint cells[]; };
 layout(location=0) uniform int width;
 layout(location=1) uniform int src;
 layout(location=2) uniform int dst;
+layout(location=3) uniform mat4 vp;
+layout(location=7) uniform vec3 eye; // relative to atlas origin
+layout(location=8) uniform sampler2D sceneDepth;
+
+// Hytale culls hidden chunk sections, so a lower observation does not prove that the old
+// top is gone. It is gone when this frame sees several blocks past the place it was.
+bool gone(ivec2 cell, uint old) {
+    vec3 p = vec3(cell.x*4+2, float(old>>16)-1024.5, cell.y*4+2) - eye;
+    p += normalize(p)*6.0;
+    vec4 clip = vp*vec4(p,1);
+    if (clip.w <= 0.0 || any(greaterThanEqual(abs(clip.xy),vec2(clip.w)))) return false;
+    ivec2 size = textureSize(sceneDepth,0);
+    ivec2 pixel = min(ivec2((clip.xy/clip.w*0.5+0.5)*vec2(size)),size-1);
+    return texelFetch(sceneDepth,pixel,0).r > clip.z/clip.w*0.5+0.5;
+}
 
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
     int index = x + y * width;
     if (width == 2048) {
-        // Replace a column on observation, including when its height drops.
-        if (live[index] != 0u) cells[index] = live[index];
+        uint seen = live[index], old = cells[index];
+        if (seen != 0u && (seen>>16 >= old>>16 || gone(ivec2(x,y),old))) cells[index] = seen;
         live[index] = 0u;
         return;
     }

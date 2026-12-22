@@ -38,6 +38,13 @@ static char *load(const char *name, size_t *size)
     return source;
 }
 
+static void settle(void)
+{
+    while (hz.pending || working)
+        poll_stream(1000000000);
+    assert(!hz.moving);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -62,7 +69,7 @@ int main(int argc, char **argv)
     PFNGLFINISHPROC finish = (void *)eglGetProcAddress("glFinish");
     hz_setup(eglGetProcAddress, load, report, argv[1]);
     assert(hz.available == 1);
-    enum { W = 161, H = 97 };
+    enum { W = 161, H = 97, CELL = 976 * 2048 + 992 };
     float scene[152] = {0}, pixels[H][W][4];
     scene[64] = scene[69] = 1.0f;
     scene[75] = -1.0f;
@@ -83,8 +90,11 @@ int main(int argc, char **argv)
     clear(atlas, 5, GL_RGBA, GL_UNSIGNED_BYTE, &white);
     bind(0, atlas);
     glUniform1i(glGetUniformLocation(capture, "auTerrainCapture"), HZ_IMAGE_UNIT);
-    hz_capture(capture, glGetUniformLocation(capture, "uHookCapture"),
-               glGetUniformLocation(capture, "uHookCacheOrigin"), 1, scene);
+    GLint on = glGetUniformLocation(capture, "uHookCapture"), origin = glGetUniformLocation(capture, "uHookCacheOrigin");
+    hz_capture(capture, on, origin, 1, scene); // starts loading, records nothing
+    assert(hz.loaded && hz.moving);
+    settle();
+    hz_capture(capture, on, origin, 1, scene);
     glBindVertexArray(hz.vao);
     assert(resize(W, H));
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, hz.fbo);
@@ -96,14 +106,14 @@ int main(int argc, char **argv)
     glUseProgram(0);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     GLuint captured = 0;
-    readBuffer(hz.buf[OBS], (960 * 2048 + 1024) * 4, 4, &captured);
+    readBuffer(hz.buf[OBS], CELL * 4, 4, &captured);
     assert(!error());
     assert(captured == ((1090u << 16) | 0x7c00u));
     unsigned input[BASE / 2048] = {0};
-    for (int i = 990; i < 1050; i++)
+    for (int i = 958; i < 1018; i++)
         input[i] = (1090u << 16) | 0x7c00u;
     // Rows at 256, 768, 1536 and 3072 blocks, in four distinct LOD bands.
-    int rows[] = {960, 832, 640, 256};
+    int rows[] = {976, 848, 656, 272};
     for (int i = 0; i < 4; i++)
         glNamedBufferSubData(hz.buf[OBS], rows[i] * sizeof input, sizeof input, input);
     GLuint depth;
@@ -148,21 +158,55 @@ int main(int argc, char **argv)
     for (int i = 0; i < 4; i++)
         assert(!cmd[i][1]);
     assert(!error());
+    settle();
     hz_select(0);
     assert(hz_render(3, scene, 2, 128, 4096) == 0);
     hz_select(2);
     load_world(scene + 132);
+    settle();
     GLuint sample = 0;
-    readBuffer(hz.buf[ATLAS], (960 * 2048 + 1024) * 4, 4, &sample);
-    assert(sample == input[1024]);
+    readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
+    assert(sample == input[992]);
+
+    // A lower column behind something nearer: the old top may only be culled, so it stays.
     GLuint lower = (1050u << 16) | 31u;
-    glNamedBufferSubData(hz.buf[OBS], (960 * 2048 + 1024) * 4, 4, &lower);
+    glNamedBufferSubData(hz.buf[OBS], CELL * 4, 4, &lower);
     assert(hz_render(4, scene, 2, 128, 4096));
-    readBuffer(hz.buf[ATLAS], (960 * 2048 + 1024) * 4, 4, &sample);
+    readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
+    assert(sample == input[992]);
+    // The same column once the sky shows where the old top was: it is gone.
+    clear(depth, 0, GL_RED, GL_FLOAT, &one);
+    glNamedBufferSubData(hz.buf[OBS], CELL * 4, 4, &lower);
+    assert(hz_render(40, scene, 2, 128, 4096));
+    readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
     assert(sample == lower);
+    settle();
+
+    // The window follows the camera and what stays inside it keeps its place in the world.
+    int x = hz.x;
+    scene[132] += 1024;
+    assert(hz_render(80, scene, 2, 128, 4096) && hz.moving);
+    settle();
+    assert(hz.x == x + 1024);
+    readBuffer(hz.buf[ATLAS], (CELL - 256) * 4, 4, &sample);
+    assert(sample == lower);
+    // Far away nothing is known. Coming back restores it from the region files.
+    scene[132] += 20000;
+    assert(hz_render(120, scene, 2, 128, 4096));
+    settle();
+    readBuffer(hz.buf[ATLAS], (CELL - 256) * 4, 4, &sample);
+    assert(!sample);
+    scene[132] -= 21024;
+    assert(hz_render(160, scene, 2, 128, 4096));
+    settle();
+    assert(hz.x == x);
+    readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
+    assert(sample == lower);
+
     hz_select(1);
     load_world(scene + 132);
-    readBuffer(hz.buf[ATLAS], (960 * 2048 + 1024) * 4, 4, &sample);
+    settle();
+    readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
     assert(!sample && !error());
-    puts("PASS: coverage, indirect rendering, GL state, persistence, terrain edits and isolated slots");
+    puts("PASS: coverage, indirect rendering, GL state, streaming, persistence, hidden tops, terrain edits and isolated slots");
 }
