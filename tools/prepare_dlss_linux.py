@@ -20,8 +20,12 @@ FILES = [
      'third_party/DLSS/include/nvsdk_ngx_defs_vk.h', '0a24d0861ace7d6b9362a67b7f08bea1b33ea123c5ce730b19133de8a891d031'),
     ('NVIDIA/DLSS', '9981c6350dc58c0ce21f024fd65e31e851c31689', 'include/nvsdk_ngx_defs_dlssd.h',
      'third_party/DLSS/include/nvsdk_ngx_defs_dlssd.h', '2e97fe1595b1334f71b51724f2cb67496e8c296a7a2eec5606da53055882e716'),
+    ('NVIDIA/DLSS', '9981c6350dc58c0ce21f024fd65e31e851c31689', 'include/nvsdk_ngx_defs_dlssg.h',
+     'third_party/DLSS/include/nvsdk_ngx_defs_dlssg.h', 'c29765ab9e0125f9d724ae9811cc2abe03738d17486ec8eee80d78a1504549e1'),
     ('NVIDIA/DLSS', '9981c6350dc58c0ce21f024fd65e31e851c31689', 'include/nvsdk_ngx_params.h',
      'third_party/DLSS/include/nvsdk_ngx_params.h', '943bc8cc5cdae03b6303016fbad3183636f2335ae27a2d18776798c3b4efabbc'),
+    ('NVIDIA/DLSS', '9981c6350dc58c0ce21f024fd65e31e851c31689', 'include/nvsdk_ngx_params_dlssg.h',
+     'third_party/DLSS/include/nvsdk_ngx_params_dlssg.h', 'c24fa5aa68ffa2808c828b75cfa32843f1606f80a145f84055ac450d7e6c74ad'),
     ('KhronosGroup/Vulkan-Headers', 'acbb9391c0a597272800cd3f4363661c00a27c77', 'LICENSE.md',
      'third_party/vulkan/LICENSE.md', '95ad366d23fadf701d355bc45fb8b82ae2d700239471d35d41286ac3b08ff903'),
     ('KhronosGroup/Vulkan-Headers', 'acbb9391c0a597272800cd3f4363661c00a27c77', 'include/vulkan/vulkan.h',
@@ -58,6 +62,8 @@ FILES = [
      'shaderpack/dlss/libnvidia-ngx-dlss.so.310.9.16', '30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6'),
     ('NVIDIA/DLSS', '9981c6350dc58c0ce21f024fd65e31e851c31689', 'lib/Linux_x86_64/rel/libnvidia-ngx-dlssd.so.310.9.16',
      'shaderpack/dlss/libnvidia-ngx-dlssd.so.310.9.16', 'a5d59de18841f15779039dda567a15dd723ba737915f489271fdb5f109fbfb96'),
+    ('NVIDIA/DLSS', '9981c6350dc58c0ce21f024fd65e31e851c31689', 'lib/Linux_x86_64/rel/libnvidia-ngx-dlssg.so.310.9.16',
+     'shaderpack/dlss/libnvidia-ngx-dlssg.so.310.9.16', '574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7'),
 ]
 
 

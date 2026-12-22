@@ -118,9 +118,7 @@ def merge_settings(defaults, previous, dlss_supported=False):
             value = match[3]
         # Disable the backend, not its tuning values: they must survive a later
         # driver repair or an upgrade to a DLSS-capable installation.
-        if not dlss_supported and name in ("AU_DLSS", "AU_RENDER_SCALE"):
-            value = "0"
-        if name == "AU_DLSS_FRAMEGEN":
+        if not dlss_supported and name in ("AU_DLSS", "AU_RENDER_SCALE", "AU_DLSS_FRAMEGEN"):
             value = "0"
         if not dlss_supported and name == "AU_GI_DENOISER":
             value = "1"

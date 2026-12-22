@@ -293,6 +293,17 @@ __declspec(dllexport) PROC SDL_GL_GetProcAddress(const char *name)
     return name ? hook_get_proc(name) : NULL;
 }
 
+#if AU_HAS_FRAMEGEN
+static void *linux_fg_window(void)
+{
+    if (lm_window) return lm_window;
+#if AU_HAS_DLSS
+    if (linux_current_window) return linux_current_window();
+#endif
+    return NULL;
+}
+#endif
+
 __declspec(dllexport) bool SDL_GL_SwapWindow(void *window)
 {
     pthread_once(&linux_init_once, linux_init);
@@ -309,6 +320,8 @@ __declspec(dllexport) bool SDL_GL_SwapWindow(void *window)
     int sw = 0, sh = 0;
     if ((g_menuOpen || g_setPerfOverlay > 0) && linux_sdl_size && linux_sdl_size(window, &sw, &sh) && sw > 0 && sh > 0 && ov_init())
         overlay_frame(sw, sh);
+    int generated = framegen_swap();
     g_frame++; // as wglSwapBuffers does: temporal history and uHookFrame advance per presented frame
+    if (generated) return true;
     return linux_sdl_swap ? linux_sdl_swap(window) : false;
 }

@@ -20,14 +20,16 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertIn("AU_DLSS 0", merged)
         self.assertIn("AU_GI_DENOISER 1", merged)
 
-    def test_dlss_build_preserves_dlss_settings_but_disables_frame_generation(self):
+    def test_dlss_build_preserves_dlss_and_frame_generation_settings(self):
         defaults = "#define AU_DLSS 0\n#define AU_GI_DENOISER 1\n#define AU_RENDER_SCALE 100\n#define AU_DLSS_FRAMEGEN 0\n"
         previous = "#define AU_DLSS 1\n#define AU_GI_DENOISER 2\n#define AU_RENDER_SCALE 77\n#define AU_DLSS_FRAMEGEN 2\n"
         merged = linux_hook.merge_settings(defaults, previous, dlss_supported=True)
         self.assertIn("AU_DLSS 1", merged)
         self.assertIn("AU_GI_DENOISER 2", merged)
         self.assertIn("AU_RENDER_SCALE 77", merged)
-        self.assertIn("AU_DLSS_FRAMEGEN 0", merged)
+        self.assertIn("AU_DLSS_FRAMEGEN 2", merged)
+        merged_no_dlss = linux_hook.merge_settings(defaults, previous, dlss_supported=False)
+        self.assertIn("AU_DLSS_FRAMEGEN 0", merged_no_dlss)
 
     def test_legacy_zeroed_dlss_settings_are_migrated(self):
         defaults = (Path(__file__).resolve().parents[2] / "shaderpack/include/AU_Settings.glsl").read_text()

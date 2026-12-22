@@ -2217,22 +2217,37 @@ static void framegen_shutdown(void)
     }
     afg_shutdown();
 }
+#ifndef _WIN32
+static void *linux_fg_window(void);
+#endif
 static int framegen_prepare(int width, int height)
 {
     if (!g_setFrameGen || g_temporalFrame != g_frame) return 0;
+#ifdef _WIN32
     HDC (WINAPI *currentDC)(void) = (HDC (WINAPI *)(void))GetProcAddress(g_real, "wglGetCurrentDC");
     HWND window = currentDC ? WindowFromDC(currentDC()) : NULL;
     // A transient startup or minimized window must not disable FG until the next toggle.
     int outputWidth, outputHeight;
     if (!window || IsIconic(window) || !render_physical_size(&outputWidth, &outputHeight) ||
         !afg_size_ready(width, height, outputWidth, outputHeight)) return 0;
+#else
+    void *window = linux_fg_window();
+    int outputWidth, outputHeight;
+    if (!window || !render_physical_size(&outputWidth, &outputHeight) ||
+        !afg_size_ready(width, height, outputWidth, outputHeight)) return 0;
+#endif
     if (g_framegenState == 0) {
         AudVulkanContext context;
         if (!afg_vulkan_context(&context)) {
             aud_shutdown(); g_dlssState = 0;
             g_dlssW = g_dlssH = g_dlssOW = g_dlssOH = g_dlssNativeW = g_dlssNativeH = 0;
         }
-        wchar_t directory[MAX_PATH]; pack_path(directory, "streamline");
+        wchar_t directory[MAX_PATH];
+#ifdef _WIN32
+        pack_path(directory, "streamline");
+#else
+        pack_path(directory, "dlss");
+#endif
         g_framegenState = afg_init(logf_, dlss_getproc, directory, window) ? 1 : -1;
         if (g_framegenState < 0) { logf_("framegen: %s", afg_status()); framegen_shutdown(); }
     }
@@ -3294,7 +3309,9 @@ static void menu_load(void)
         if (nf >= 5) to_wide(m->help, 192, f[4]);
         snprintf(m->define, sizeof(m->define), "%s", f[0]);
 #ifndef _WIN32
+#if !AU_HAS_FRAMEGEN
         if (!strcmp(m->define, "AU_DLSS_FRAMEGEN") || !strcmp(m->define, "!DLSS_FG_INFO")) continue;
+#endif
 #if !AU_HAS_DLSS
         if (!strncmp(m->define, "AU_DLSS", 7) || !strcmp(m->define, "!DLSS_INFO") || !strcmp(m->define, "AU_RENDER_SCALE")) continue;
 #endif

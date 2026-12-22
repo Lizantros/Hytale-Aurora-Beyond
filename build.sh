@@ -41,7 +41,12 @@ sdk=${DLSS_SDK_DIR:-"$root/third_party/DLSS"}
 vulkan=${VULKAN_HEADERS_DIR:-"$root/third_party/vulkan"}
 if [[ ${AU_DLSS:-auto} != 0 && -f "$sdk/include/nvsdk_ngx_defs.h" && -f "$vulkan/include/vulkan/vulkan.h" ]]; then
     dlss=(-DAU_HAS_DLSS=1 "-I$sdk/include" "-I$vulkan/include" "$root/hook/aud_dlss.c")
-    echo 'Building with native Linux DLSS support (NVIDIA RTX runtime required).'
+    if [[ -f "$sdk/include/nvsdk_ngx_defs_dlssg.h" ]]; then
+        dlss+=(-DAU_HAS_FRAMEGEN=1 "$root/hook/aud_framegen_linux.c")
+        echo 'Building with native Linux DLSS + NGX Frame Generation support (NVIDIA RTX runtime required).'
+    else
+        echo 'Building with native Linux DLSS support (NVIDIA RTX runtime required).'
+    fi
 elif [[ ${AU_DLSS:-auto} == 1 ]]; then
     echo 'DLSS SDK/Vulkan headers missing. Run python3 tools/prepare_dlss_linux.py first.' >&2
     exit 1

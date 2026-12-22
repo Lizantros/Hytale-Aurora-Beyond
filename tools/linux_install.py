@@ -78,7 +78,7 @@ def build_proxy(force=False, backend="native", client=None):
     build_env = os.environ.copy()
     build_env["AU_DLSS"] = "1" if dlss_supported else "0"
     previous_dlss = proxy.is_file() and linux_hook.DLSS_MARKER in proxy.read_bytes()
-    inputs = [ROOT / "hook/aud_dlss.c", ROOT / "build.sh", *(ROOT / "hook").glob("*.h"), ROOT / "hook/hook.c", ROOT / "hook/sdl_proxy.map"]
+    inputs = [ROOT / "hook/aud_dlss.c", ROOT / "hook/aud_framegen_linux.c", ROOT / "build.sh", *(ROOT / "hook").glob("*.h"), ROOT / "hook/hook.c", ROOT / "hook/sdl_proxy.map"]
     if force or previous_dlss != dlss_supported or not proxy.is_file() or any(p.stat().st_mtime_ns > proxy.stat().st_mtime_ns for p in inputs):
         try:
             subprocess.run(["bash", str(ROOT / "build.sh")], check=True, env=build_env)
