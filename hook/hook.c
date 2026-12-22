@@ -528,7 +528,8 @@ typedef struct {
     GLint locGICompact, locGISourceSize, locGIPreviousInverse, locGIPreviousDepth;
     GLint locVoxGeo, locVoxCol;
 #if AU_HAS_HORIZONS
-    GLint locCapture, locOrigin, locHorizon, locHorizonValid;
+    GLint locCapture, locOrigin, locHorizon, locHorizonValid, locHorizonReach;
+    int reachFrame;
 #endif
     GLint locNativeEmission;
     GLint locMaterialLOD;
@@ -1219,7 +1220,8 @@ static int g_setPerfOverlay;           // AU_PERF_OVERLAY: 0 off, 1 frame rate, 
 static int g_setPerfOverlayPos;        // AU_PERF_OVERLAY_POS: 0 top left, 1 top right, 2 bottom left, 3 bottom right
 static int g_setVoxelColors;
 static int g_temporalFrame = -1, g_temporalValid;
-static float g_temporalScene[152], g_temporalPreviousScene[152];
+#define SCENE_FLOATS 208                 // uboSceneDataBlock up to FogParams
+static float g_temporalScene[SCENE_FLOATS], g_temporalPreviousScene[SCENE_FLOATS];
 static void framegen_before_ui(ProgRec *program);
 static void framegen_after_scene(ProgRec *program);
 #if AU_HAS_DLSS
@@ -1239,6 +1241,11 @@ static GLuint horizonImage;
 static unsigned g_draws; // the game's draw calls since the last FPS line
 static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances);
 static void materials_draw_check(void);
+#if AU_HAS_HORIZONS
+static void horizon_mask(const ProgRec *p);
+#else
+#define horizon_mask(p) ((void)0)
+#endif
 static void materials_use(ProgRec *p);
 typedef struct { GLint viewport[4], scissor[4]; int active, fragmentLocation; } RenderUIState;
 static RenderUIState render_ui_begin(void);
@@ -1251,12 +1258,13 @@ AU_GL_EXPORT void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count)
     terrain_draw(program,count,1);
     share_draw_capture();
     if (g_matProgRec) materials_draw_check();
-    if (g_giProg && g_giProg == g_curProg) { gi_draw(mode, first, count); return; }
+    if (g_giProg && g_giProg == g_curProg) { gi_draw(mode, first, count); horizon_mask(program); return; }
     if (g_dlssProg && g_dlssProg == g_curProg) { dlss_draw(mode, first, count); return; }
     if (g_dlssPending && dlss_present()) return;
     framegen_before_ui(program);
     RenderUIState ui = render_ui_begin();
     r_glDrawArrays(mode, first, count);
+    horizon_mask(program);
     render_ui_end(ui);
     framegen_after_scene(program);
 }
@@ -1734,6 +1742,23 @@ static int shaft_bind(int w, int h)
     return 1;
 }
 
+#if AU_HAS_HORIZONS
+// How far the game draws its own terrain: its fog ends at the view distance chosen in its menu.
+static int horizon_native(const float *scene)
+{
+    static int last;
+    float end = scene[205];
+    int radius = end >= 32 && end <= 2048 ? (int)end : horizonNear;
+    if (radius != last) logf_("horizons: native view distance %d blocks%s", radius, radius == (int)end ? "" : " (setting)");
+    return last = radius;
+}
+
+static void horizon_mask(const ProgRec *p)
+{
+    if (horizonSlot && horizonFrame == g_frame && horizonImage && p && !strcmp(p->pname, "DeferredFS")) hz_mask_sky();
+}
+#endif
+
 static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances)
 {
     g_draws++;
@@ -1760,6 +1785,10 @@ static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances)
             lastProgram = g_curProg;
         }
     }
+    if (p->locHorizonReach >= 0 && p->reachFrame != g_frame) {
+        p->reachFrame = g_frame;
+        r_glUniform1fv(p->locHorizonReach,HZ_SECTORS,hz_reach());
+    }
     if (p->locHorizon < 0) return;
     if (horizonFrame != g_frame && scene && !strcmp(p->pname,"DeferredFS")) {
         int unit = -1;
@@ -1768,7 +1797,7 @@ static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances)
             if (u->fn == U_1I && u->data && !strcmp(u->name,"uDepthTexture")) unit = *(GLint *)u->data;
         }
         profile_use("Horizons terrain");
-        horizonImage = hz_render(g_frame,scene,unit,horizonNear,horizonFar);
+        horizonImage = hz_render(g_frame,scene,unit,horizon_native(scene),horizonFar);
         horizonFrame = g_frame;
         profile_use("DeferredFS");
     }
@@ -2831,6 +2860,8 @@ static void check_extras(GLuint prog, ProgRec *p)
     p->locOrigin = r_glGetUniformLocation(prog,"uHookCacheOrigin");
     p->locHorizon = r_glGetUniformLocation(prog,"uHookHorizon");
     p->locHorizonValid = r_glGetUniformLocation(prog,"uHookHorizonValid");
+    p->locHorizonReach = r_glGetUniformLocation(prog,"uHookHorizonReach");
+    p->reachFrame = -1;
     if (p->locHorizon >= 0) r_glUniform1i(p->locHorizon,HORIZON_UNIT);
     if (p->locCapture >= 0) r_glUniform1i(r_glGetUniformLocation(prog,"auTerrainCapture"),HZ_IMAGE_UNIT);
 #endif

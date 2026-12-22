@@ -77,10 +77,27 @@ void DoAtmosphericFog(inout vec3 color, vec3 playerPos, float lViewPos, float Vd
 #endif
 }
 
-// Returns the fog amount (the sky fade) and blends `color` towards the sky.
-float DoBorderFog(inout vec3 color, float lPos, float VdotU, float VdotS, float dither)
+#if AU_HORIZONS
+uniform float uHookHorizonReach[32]; // hook: known distant terrain in each direction, 0 = none
+#endif
+
+// Where the terrain ends in this direction: the game's view distance, or further where Horizons
+// continues it.
+float AU_TerrainEnd(vec2 direction)
 {
-    float fog = lPos / GetRenderDistance();
+    float end = GetRenderDistance();
+#if AU_HORIZONS
+    float sector = atan(direction.y, direction.x) * (32.0 / 6.28318531) + 31.5;
+    int first = int(floor(sector));
+    end = max(end, mix(uHookHorizonReach[first & 31], uHookHorizonReach[(first + 1) & 31], fract(sector)));
+#endif
+    return end;
+}
+
+// Returns the fog amount (the sky fade) and blends `color` towards the sky.
+float DoBorderFog(inout vec3 color, float lPos, float end, float VdotU, float VdotS, float dither)
+{
+    float fog = lPos / end;
     fog = pow2(pow2(fog));
     fog = pow2(pow2(fog));
     fog = 1.0 - exp(-3.0 * fog);
@@ -156,7 +173,7 @@ float DoAUFog(inout vec3 color, vec3 playerPos, float dither, float skyLightHere
     DoAtmosphericFog(color, playerPos, lViewPos, VdotS, dither);
 #endif
 #if AU_BORDER_FOG
-    skyFade = DoBorderFog(color, max(length(playerPos.xz), abs(playerPos.y)), VdotU, VdotS, dither);
+    skyFade = DoBorderFog(color, max(length(playerPos.xz), abs(playerPos.y)), AU_TerrainEnd(playerPos.xz + vec2(0.0001, 0.0)), VdotU, VdotS, dither);
 #endif
     if (IsCameraUnderwater > 0.5) color = mix(color, waterFogColor, GetWaterFog(lViewPos));
     return skyFade;

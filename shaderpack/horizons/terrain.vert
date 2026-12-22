@@ -13,11 +13,12 @@ void main() {
     vec3 p = vec3(box.x,(box.z>>16)-1024,box.y) - eye;
     vec3 local = face == 0 ? vec3(uv.x,0,uv.y)
                : face < 3 ? vec3(uv.x,-uv.y,face-1) : vec3(face-3,-uv.y,uv.x);
-    p += local*vec3(float(box.w>>8)*scale,2.0*scale,scale);
+    p += local*vec3(float((box.w>>8)&255)*scale,float(box.w>>16),scale);
     vec4 clip = vp*vec4(p,1);
     // A separate depth target extends past Hytale's far clip.
     viewDepth = clip.w;
     gl_Position = vec4(clip.xy,0.0,clip.w);
     color = vec3((box.z>>10)&31,(box.z>>5)&31,box.z&31)/31.0;
-    color *= face == 0 ? 1.0 : face < 3 ? 0.78 : 0.65;
+    // The face rides on red: 0 top, 1 -z, 2 +z, 3 -x, 4 +x. See AU_Horizons.glsl.
+    color.r += 2.0*float(face);
 }

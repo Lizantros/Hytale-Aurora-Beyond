@@ -3,7 +3,7 @@ typedef struct {
     int frame;
     void *mapped;
     ptrdiff_t mappedOffset, mappedSize;
-    float scene[152];
+    float scene[SCENE_FLOATS];
 } TemporalBuffer;
 
 // Copies of the game's scene uniform buffers, kept up to date from its own writes. Reading one
@@ -169,7 +169,7 @@ static void temporal_prepare(ProgRec *program)
         getBlock(g_curProg, block, 0x8a3f, &binding);
         getIndexed(0x8a28, (GLuint)binding, &buffer);
         if (buffer <= 0) return;
-        float scene[152];
+        float scene[SCENE_FLOATS];
         TemporalBuffer *record = temporal_record((GLuint)buffer);
         // The game may fill the buffer just before the frame it is for.
         int cached = record && g_frame - record->frame <= 1;

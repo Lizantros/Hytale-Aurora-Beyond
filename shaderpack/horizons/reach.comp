@@ -1,0 +1,28 @@
+#version 420 core
+#extension GL_ARB_explicit_uniform_location : require
+#extension GL_ARB_compute_shader : require
+#extension GL_ARB_shader_storage_buffer_object : require
+#extension GL_ARB_shading_language_420pack : require
+layout(local_size_x=32) in;
+layout(std430,binding=1) readonly buffer Atlas { uint cells[]; };
+layout(std430,binding=5) writeonly buffer Reach { float reach[32]; };
+layout(location=0) uniform vec3 eye; // relative to atlas origin
+layout(location=1) uniform ivec2 limits;
+
+// Second level of the atlas: cells of 8 blocks.
+bool known(vec2 p) {
+    ivec2 c = ivec2(floor(p/8.0));
+    return all(greaterThanEqual(c,ivec2(0))) && all(lessThan(c,ivec2(1024))) && cells[4194304+c.y*1024+c.x] != 0u;
+}
+void main() {
+    float angle = (float(gl_LocalInvocationID.x)+0.5)*6.28318531/32.0;
+    vec2 ahead = vec2(cos(angle),sin(angle)), side = vec2(-ahead.y,ahead.x);
+    float last = 0.0;
+    // Start inside the native terrain. Stop at the first gap wider than 48 blocks.
+    for (float r = max(float(limits.x)-32.0,0.0); r < float(limits.y) && r-max(last,float(limits.x)-32.0) <= 48.0; r += 16.0) {
+        int n = 0;
+        for (int k = -1; k <= 1; k++) n += int(known(eye.xz + ahead*r + side*(float(k)*r*0.065)));
+        if (n >= 2) last = r;
+    }
+    reach[gl_LocalInvocationID.x] = last;
+}

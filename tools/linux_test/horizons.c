@@ -203,6 +203,55 @@ int main(int argc, char **argv)
     readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
     assert(sample == lower);
 
+    // The distant terrain takes a depth just in front of the sky and leaves native depth alone.
+    {
+        GLuint fbo, z;
+        assert(hz_render(161, scene, 2, 128, 4096));
+        static float d[H][W];
+        glCreateFramebuffers(1, &fbo);
+        glCreateTextures(GL_TEXTURE_2D, 1, &z);
+        glTextureStorage2D(z, 1, GL_DEPTH_COMPONENT24, W, H);
+        glNamedFramebufferTexture(fbo, GL_DEPTH_ATTACHMENT, z, 0);
+        for (int native = 0; native < 2; native++) {
+            float value = native ? 0.5f : 1;
+            clear(z, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &value);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+            hz_mask_sky();
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            readTexture(z, 0, GL_DEPTH_COMPONENT, GL_FLOAT, sizeof d, d);
+            readTexture(hz.color, 0, GL_RGBA, GL_FLOAT, sizeof pixels, pixels);
+            int covered = 0;
+            for (int i = 0; i < H; i++)
+                for (int j = 0; j < W; j++) {
+                    int distant = pixels[i][j][3] > 0;
+                    covered += distant;
+                    assert(native ? fabsf(d[i][j] - 0.5f) < 1e-6f : distant ? d[i][j] < 1 && d[i][j] > 0.999f : d[i][j] == 1);
+                }
+            assert(covered > 0);
+        }
+        assert(!error());
+    }
+
+    // Terrain known without a gap from the native radius to 600 blocks in every direction.
+    {
+        GLuint disc = (1050u << 16) | 31u;
+        int cx = ((int)scene[132] - hz.x) / 4, cz = ((int)scene[134] - hz.z) / 4;
+        static unsigned rowOf[2048];
+        for (int i = -150; i <= 150; i++) {
+            int half = (int)sqrtf(150.f * 150 - i * i);
+            for (int j = 0; j <= 2 * half; j++)
+                rowOf[j] = disc;
+            glNamedBufferSubData(hz.buf[OBS], ((cz + i) * 2048 + cx - half) * 4, (2 * half + 1) * 4, rowOf);
+        }
+        for (int i = 0; i < 200; i++) {
+            assert(hz_render(200 + i, scene, 2, 128, 4096));
+            finish();
+        }
+        for (int i = 0; i < HZ_SECTORS; i++)
+            assert(hz_reach()[i] > 540 && hz_reach()[i] < 640);
+        settle();
+    }
+
     // The Ctrl+F9 view: the frame on the left, the cache alone on the right although nearer
     // terrain hides it in the scene, the map below, and the game's state as it was.
     enum { CW = 640, CH = 360 };
@@ -216,7 +265,8 @@ int main(int argc, char **argv)
     clear(windowTexture, 0, GL_RGBA, GL_UNSIGNED_BYTE, &blue);
     glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, (GLint *)&bound);
     scene[138] = -1;
-    assert(hz_compare(window, 160, scene, CW, CH, 128, 4096));
+    scene[133] = 60;
+    assert(hz_compare(window, 400, scene, CW, CH, 128, 4096));
     assert(!error());
     GLint after = 0, port[4];
     glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, &after);
@@ -228,13 +278,13 @@ int main(int argc, char **argv)
     for (int i = 0; i < CH; i++)
         for (int j = 0; j < CW; j++) {
             unsigned char *c = view[i][j];
-            int red = c[0] > 60 && !c[1] && !c[2];
+            int known = c[2] > 60 && !c[0] && !c[1];
             game += i > CH / 2 && j < CW / 2 && c[2] == 255 && !c[0];
-            cache += i > CH / 2 && j > CW / 2 && red;
-            map += i < CH / 2 && red;
+            cache += i > CH / 2 && j > CW / 2 && known;
+            map += i < CH / 2 && known;
         }
     printf("compare view: %d game, %d cache, %d map pixels\n", game, cache, map);
-    assert(game > 40000 && cache > 0 && map > 0);
+    assert(game > 40000 && cache > 5000 && map > 2000);
     if (getenv("HZ_VIEW")) {
         FILE *f = fopen(getenv("HZ_VIEW"), "wb");
         fprintf(f, "P6 %d %d 255\n", CW, CH);
@@ -249,5 +299,5 @@ int main(int argc, char **argv)
     settle();
     readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
     assert(!sample && !error());
-    puts("PASS: coverage, indirect rendering, GL state, streaming, persistence, hidden tops, compare view, terrain edits and isolated slots");
+    puts("PASS: coverage, indirect rendering, GL state, streaming, persistence, hidden tops, compare view, sky depth, reach, terrain edits and isolated slots");
 }

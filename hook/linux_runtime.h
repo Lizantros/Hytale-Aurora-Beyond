@@ -330,7 +330,7 @@ __declspec(dllexport) bool SDL_GL_SwapWindow(void *window)
     int sw = 0, sh = 0;
 #if AU_HAS_HORIZONS
     if (horizonCompare && horizonSlot && g_temporalFrame == g_frame && linux_sdl_size && linux_sdl_size(window, &sw, &sh))
-        hz_compare(0, g_frame, g_temporalScene, sw, sh, horizonNear, horizonFar);
+        hz_compare(0, g_frame, g_temporalScene, sw, sh, horizon_native(g_temporalScene), horizonFar);
 #endif
     if ((g_menuOpen || g_setPerfOverlay > 0) && linux_sdl_size && linux_sdl_size(window, &sw, &sh) && sw > 0 && sh > 0 && ov_init())
         overlay_frame(sw, sh);

@@ -279,11 +279,14 @@ void main()
             vec4 distant = AU_DistantSurface(texCoords);
             if (distant.a > 0.0) {
                 vec3 ray = mat3(InvViewMatrix) * AU_ViewPosition(texCoords, distant.a);
-                float d = length(ray);
-                vec3 haze = max(ambientColor, vec3(0.015)) * vec3(0.76, 0.88, 1.05);
-                vec3 lit = distant.rgb * (ambientColor + lightColor * max(lightVec.y, 0.0));
-                float fog = mix(0.22, 0.98, smoothstep(float(AU_HORIZON_NEAR), float(AU_HORIZON_FAR), d));
-                outColor = vec4(mix(lit, haze, fog), 0.0);
+                vec3 distantNormal;
+                vec3 distantAlbedo = AU_DistantAlbedo(distant, distantNormal);
+                distantAlbedo = mix(vec3(GetLuminance(distantAlbedo)), distantAlbedo, AU_ALBEDO_SATURATION) * AU_ALBEDO_MULT;
+                // The same light and fog as the native terrain it continues.
+                vec3 far = AU_DoLighting(distantAlbedo, distantNormal, ray, 1.0, vec3(0.0), GetCloudShadow(ray), 1.0,
+                                         0, 0.0, 0.0, 0.25, false);
+                DoAUFog(far, ray, GetDither(gl_FragCoord.xy), 1.0);
+                outColor = vec4(far, 0.0);
                 return;
             }
         }

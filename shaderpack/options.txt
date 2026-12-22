@@ -11,7 +11,7 @@ AU_FAST_LIGHTS | Sparse light lists | bool | 0 | Experimental. Assigns each colo
 AU_FAST_SAMPLING | Adaptive sampling | bool | 0 | Experimental. Reduces shadow, shaft, GTAO and bounce sampling on flat areas to boost FPS.
 AU_DISTANCE_SHADING | Distance shading | bool | 0 | Reduce distant shadow, ambient occlusion, shaft and reflection samples. Keeps nearby detail.
 AU_HORIZONS | Horizons cache | enum 0:Off 1:Session 2:World_A 3:World_B 4:World_C 5:World_D | 0 | Experimental Linux surface LOD. Assign each world its own slot before exploring. Turn off before changing worlds. Session uses memory only.
-AU_HORIZON_NEAR | Native terrain radius | range 64 512 32 | 384 | Match Hytale view distance in blocks. Native surfaces always win. This does not change the game view distance.
+AU_HORIZON_NEAR | Native terrain radius | range 64 512 32 | 384 | Only used when the game does not report its view distance, which Horizons follows by itself. This does not change the game view distance.
 AU_HORIZON_FAR | Horizon distance | enum 1024:1024 2048:2048 4096:4096 | 2048 | Maximum distance in blocks for previously observed terrain. Coverage ends at the cache boundary.
 AU_PRESET | Profile family | internal | 2
 AU_SCREEN_BRIGHTNESS | Brightness | range 0.0 2.0 0.05 | 1.0 | Overall brightness of shaded areas and nights (like Minecraft's brightness slider).

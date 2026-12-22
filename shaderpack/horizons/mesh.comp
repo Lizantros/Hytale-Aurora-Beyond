@@ -15,6 +15,24 @@ layout(location=6) uniform ivec2 limits;
 const int offset[4] = int[4](0,4194304,5242880,5505024);
 shared uint row[256];
 
+uint raw(int level, int width, ivec2 p) {
+    return any(lessThan(p,ivec2(0))) || any(greaterThanEqual(p,ivec2(width))) ? 0u : cells[offset[level]+p.y*width+p.x];
+}
+// A cell never seen from any side but with known ones around it, such as the ground beside a
+// trunk, takes the lowest of them. Larger unknown areas stay open.
+uint height(int level, int width, ivec2 p) {
+    uint v = raw(level,width,p);
+    for (int r = 1; v == 0u && r <= 3; r++) {
+        uint a[4] = uint[4](raw(level,width,p+ivec2(r,0)),raw(level,width,p-ivec2(r,0)),
+                            raw(level,width,p+ivec2(0,r)),raw(level,width,p-ivec2(0,r)));
+        int n = 0;
+        uint low = 0xffffffffu;
+        for (int k = 0; k < 4; k++) if (a[k] != 0u) { n++; low = min(low,a[k]); }
+        if (n >= 3) v = low;
+    }
+    return v;
+}
+
 // Conservative bounds for the top and vertical skirts. Leave near-plane
 // intersections to the rasterizer, and large rectangles to the final depth test.
 bool visible(vec3 center, vec3 radius) {
@@ -48,7 +66,7 @@ void main() {
     uint v = 0u;
     if ((level == 0 || band >= (256<<level)) && distanceXZ >= float(limits.x) - 2.0*scale
         && distanceXZ < float(limits.y) && all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,ivec2(width))))
-        v = cells[offset[level]+p.y*width+p.x];
+        v = height(level,width,p);
     int i = int(gl_LocalInvocationIndex);
     row[i] = v;
     barrier();
@@ -56,9 +74,20 @@ void main() {
     if (v == 0u || ((i&15) != 0 && row[i-1] == v)) return;
     int run = 1;
     while ((i&15)+run < 16 && row[i+run] == v) ++run;
-    vec3 extent = vec3(scale*run, 2*scale, scale);
+    // Walls reach the lowest neighbour, so that cliffs and tree tops do not float.
+    int top = int(v>>16), low = top;
+    for (int k = 0; k < run; k++) {
+        uint a = height(level,width,p+ivec2(k,1)), b = height(level,width,p+ivec2(k,-1));
+        if (a != 0u) low = min(low,int(a>>16));
+        if (b != 0u) low = min(low,int(b>>16));
+    }
+    uint a = height(level,width,p-ivec2(1,0)), b = height(level,width,p+ivec2(run,0));
+    if (a != 0u) low = min(low,int(a>>16));
+    if (b != 0u) low = min(low,int(b>>16));
+    int depth = min(top-low+2*scale,4095);
+    vec3 extent = vec3(scale*run, depth, scale);
     vec3 origin = vec3(p.x*scale, int(v>>16)-1024, p.y*scale);
     if (!visible(origin-eye+extent*vec3(0.5,-0.5,0.5), extent*0.5)) return;
     uint slot = atomicAdd(draw[level].y,1u);
-    boxes[level*65536+int(slot)] = ivec4(p*scale, int(v), (run<<8)|scale);
+    boxes[level*65536+int(slot)] = ivec4(p*scale, int(v), (depth<<16)|(run<<8)|scale);
 }
