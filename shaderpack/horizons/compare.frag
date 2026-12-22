@@ -57,9 +57,10 @@ void main() {
             else if (info.x != 0) {
                 ivec2 size = textureSize(horizon,0);
                 vec4 seen = texelFetch(horizon,min(ivec2(q*vec2(size)),size-1),0);
-                int face = int(seen.r*0.5);
-                seen.r -= 2.0*float(face);
-                color = seen.a > 0.0 ? seen.rgb*(face == 0 ? 1.0 : face < 3 ? 0.78 : 0.65) : vec3(0.35,0.5,0.7);
+                uint c = uint(seen.r), i = uint(seen.g);
+                vec2 o = vec2(i&255u,(i>>8)&255u)/127.0-1.0;
+                float light = 0.8+0.2*(1.0-abs(o.x)-abs(o.y))+0.08*o.x;
+                color = seen.a > 0.0 ? vec3(c&255u,(c>>8)&255u,c>>16)/255.0*light : vec3(0.35,0.5,0.7);
             }
         }
         vec2 t = (p - vec2(gap*2.5+float(side)*(w+gap),gap*2.5))/(4.0*unit);

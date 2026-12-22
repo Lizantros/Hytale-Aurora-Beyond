@@ -31,9 +31,9 @@ def check_terrain():
         for key, value in dict(HORIZONS=2, LOCAL_LIGHTS=local, SSS_VOXEL=local, FAST_LIGHTS=1).items():
             code = re.sub(rf'^#define AU_{key} \d+', f'#define AU_{key} {value}', code, flags=re.M)
         subprocess.run(['glslangValidator', '--stdin', '-S', 'vert'], input=code, text=True, check=True)
-    for path in sorted((PACK / 'horizons').glob('*')):
+    for path in sorted(p for p in (PACK / 'horizons').iterdir() if p.suffix != '.glsl'):
         subprocess.run(['glslangValidator', path], check=True)
-    print('8 chunk vertex variants and 8 terrain pipeline shaders passed')
+    print('8 chunk vertex variants and the terrain pipeline shaders passed')
 
 
 def check():

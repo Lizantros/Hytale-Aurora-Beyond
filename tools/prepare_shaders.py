@@ -196,10 +196,7 @@ def make_map_chunk_vs(s):
     s = replace(s, '#include "Shading_inc.glsl"\n', '#include "Shading_inc.glsl"\n#include "AU_Settings.glsl"\n'
                 '#if AU_VOXEL_WORLD && !ALPHA_BLEND && !USE_SCENE_DATA_OVERRIDE\n'
                 'uniform sampler2DArray uTexture;\nuniform sampler2DArray uHookMaterials;\nout vec3 auEmitterPositionWS;\n#include "AU_Emission.glsl"\n'
-                '#define AU_VOX_WRITER_ONLY\n#include "AU_Voxel.glsl"\n#endif\n'
-                '#if AU_HORIZONS && DEFERRED && !ALPHA_BLEND && !USE_SCENE_DATA_OVERRIDE && !ANIMATED\n'
-                '#if !AU_VOXEL_WORLD\nuniform sampler2DArray uTexture;\n#endif\n'
-                '#include "AU_TerrainCapture.glsl"\n#endif\n')
+                '#define AU_VOX_WRITER_ONLY\n#include "AU_Voxel.glsl"\n#endif\n')
     s = replace(s, "    fragPackedData = packData(effectID, shadingMode);\n", snippet("voxelize.glsl") + "\n    fragPackedData = packData(effectID, shadingMode);\n")
     s = replace(s, "uniform mat4 uModelMatrix;\n", "uniform mat4 uModelMatrix;\nuniform vec2 uHookJitter;\n")
     s = replace(s, "#endif // ALPHA_BLEND\n\n    float lightExposition;\n", "#endif // ALPHA_BLEND\n#if !USE_SCENE_DATA_OVERRIDE\n"

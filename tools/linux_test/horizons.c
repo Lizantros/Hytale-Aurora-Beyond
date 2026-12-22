@@ -1,294 +1,361 @@
-// Headless integration test, including real compute, indirect draw and cache I/O.
+// Headless integration test of Horizons on synthetic chunk meshes laid out like Hytale's: recording
+// from vertex buffers, the worker, coarser levels, files, native chunks, drawing and GL state.
 #include <assert.h>
 #include <stdarg.h>
 #include <EGL/egl.h>
+#include <unistd.h>
 #include "../../hook/horizons.c"
 
-static void report(const char *fmt, ...)
+enum { W = 161, H = 97, TILES = 40, MESHES = 3 };
+static PFNGLCLEARTEXIMAGEPROC clear;
+static PFNGLGETERRORPROC error;
+static PFNGLGETTEXTUREIMAGEPROC readTexture;
+static PFNGLDELETEVERTEXARRAYSPROC deleteArrays;
+static PFNGLVERTEXATTRIBIPOINTERPROC attribute;
+static GLuint atlas, depth, fixture, array[MESHES], vertices[MESHES], elements[MESHES];
+static int indexCount[MESHES], frame = 1;
+static float scene[208], pixels[H][W][4];
+
+static void report(const char *format, ...)
 {
     va_list args;
-    va_start(args, fmt);
-    vfprintf(stderr, fmt, args);
+    va_start(args, format);
+    vfprintf(stderr, format, args);
     fputc('\n', stderr);
     va_end(args);
 }
+
 static char *load(const char *name, size_t *size)
 {
-    if (!strcmp(name, "fixture.vert")) {
-        char *capture = load("include/AU_TerrainCapture.glsl", NULL);
-        char *source = calloc(strlen(capture) + 1024, 1);
-        sprintf(source,
-                "#version 410 core\n#extension GL_ARB_shader_image_load_store : require\n"
-                "uniform sampler2DArray uTexture;\n%s\n"
-                "void main(){gl_Position=vec4(0,0,0,1); if(uHookCapture==0)return;"
-                "int y=gl_VertexID==0 ? 65 : 37;"
-                "AU_RecordColumn(ivec3(-128,y,-192),vec2(0.1),vec2(1),0.0,vec3(1,0,0));}",
-                capture);
-        free(capture);
-        return source;
-    }
+    (void)size;
+    if (!strcmp(name, "fixture.vert"))
+        return strdup("#version 410 core\nin ivec4 vertPositionAndDoubleSidedAndBlockId;in uvec4 vertTexCoords;"
+                      "in uvec4 vertDataPacked;void main(){gl_Position=vec4(vertPositionAndDoubleSidedAndBlockId)"
+                      "+vec4(vertTexCoords+vertDataPacked);}");
     FILE *f = fopen(name, "rb");
     assert(f);
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    rewind(f);
-    char *source = calloc(n + 1, 1);
-    assert(fread(source, 1, n, f) == (size_t)n);
+    char *source = calloc(1, 1 << 16);
+    assert(fread(source, 1, (1 << 16) - 1, f) > 0);
     fclose(f);
     return source;
 }
 
+// A chunk whose ground is `rows` rows of blocks deep, at height y.
+static void ground(int mesh, int y, int rows)
+{
+    int count = rows * 32;
+    HvVertex *v = calloc((size_t)count * 4, sizeof *v);
+    uint32_t *index = calloc((size_t)count * 6, 4);
+    for (int i = 0; i < count; i++) {
+        static const int corner[4][2] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}}, order[6] = {0, 1, 2, 0, 2, 3};
+        for (int k = 0; k < 4; k++)
+            v[i * 4 + k] = (HvVertex){.position = {(int16_t)((i % 32 + corner[k][0]) * 512), (int16_t)(y * 512),
+                                                   (int16_t)((i / 32 + corner[k][1]) * 512)},
+                                      .uv = {(uint16_t)(corner[k][0] * 32), (uint16_t)(corner[k][1] * 32)},
+                                      .normal = 0x80ff80, .tint = 0x0000ff /* red */, .light = 0xff000000u};
+        for (int k = 0; k < 6; k++)
+            index[i * 6 + k] = (uint32_t)(i * 4 + order[k]);
+    }
+    if (array[mesh]) {
+        deleteArrays(1, &array[mesh]);
+        glDeleteBuffers(1, &vertices[mesh]);
+        glDeleteBuffers(1, &elements[mesh]);
+    }
+    glCreateVertexArrays(1, &array[mesh]);
+    glCreateBuffers(1, &vertices[mesh]);
+    glCreateBuffers(1, &elements[mesh]);
+    glNamedBufferStorage(vertices[mesh], count * 4 * (int)sizeof *v, v, 0);
+    glNamedBufferStorage(elements[mesh], count * 6 * 4, index, 0);
+    glBindVertexArray(array[mesh]);
+    glBindBuffer(GL_ARRAY_BUFFER, vertices[mesh]);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements[mesh]);
+    static const char *names[3] = {"vertPositionAndDoubleSidedAndBlockId", "vertTexCoords", "vertDataPacked"};
+    static const GLenum types[3] = {GL_SHORT, GL_UNSIGNED_SHORT, GL_UNSIGNED_INT};
+    for (int i = 0; i < 3; i++) {
+        GLint at = glGetAttribLocation(fixture, names[i]);
+        glEnableVertexArrayAttrib(array[mesh], (GLuint)at);
+        attribute((GLuint)at, 4, types[i], sizeof *v, (void *)(size_t)(i * 8));
+    }
+    indexCount[mesh] = count * 6;
+    free(v);
+    free(index);
+}
+
+// The draw of one chunk by the game, without the first `skip` indices.
+static void chunk(int mesh, int x, int y, int z, int skip)
+{
+    float model[16] = {[0] = 1, [5] = 1, [10] = 1, [15] = 1};
+    model[12] = (float)x * 32 - scene[132];
+    model[13] = (float)y * 32 - scene[133];
+    model[14] = (float)z * 32 - scene[134];
+    glUseProgram(fixture);
+    glBindVertexArray(array[mesh]);
+    hz_mesh(frame, HV_MESH_BLOCKS, scene, model, atlas, indexCount[mesh] - skip, (size_t)skip * 4);
+}
+
+static GLuint render(void)
+{
+    glUseProgram(0);
+    return hz_render(frame++, scene, 2, 96, 4096);
+}
+
+// Lets the worker read what the camera needs and the GPU receive it.
 static void settle(void)
 {
-    while (hz.pending || working)
-        poll_stream(1000000000);
-    assert(!hz.moving);
+    for (int i = 0; i < 3; i++) {
+        render();
+        usleep(300000); // the worker looks at the camera four times a second
+        assert(hw_flush(60));
+    }
+    for (int i = 0; i < 20; i++)
+        assert(render());
+}
+
+static int count_pixels(void)
+{
+    readTexture(hz.color, 0, GL_RGBA, GL_FLOAT, sizeof pixels, pixels);
+    int hits = 0;
+    for (int i = 0; i < H; i++)
+        for (int j = 0; j < W; j++)
+            hits += pixels[i][j][3] > 0;
+    return hits;
 }
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);
     assert(argc == 2);
     EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (!eglInitialize(display, NULL, NULL) || !eglBindAPI(EGL_OPENGL_API))
         return 77;
-    EGLint configArgs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE};
+    EGLint wanted[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE};
     EGLConfig config;
     EGLint count;
-    if (!eglChooseConfig(display, configArgs, &config, 1, &count) || !count)
+    if (!eglChooseConfig(display, wanted, &config, 1, &count) || !count)
         return 77;
     EGLint args[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE};
     EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, args);
     if (!context || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context))
         return 77;
-    PFNGLGETERRORPROC error = (void *)eglGetProcAddress("glGetError");
-    PFNGLGETTEXTUREIMAGEPROC readTexture = (void *)eglGetProcAddress("glGetTextureImage");
-    PFNGLGETNAMEDBUFFERSUBDATAPROC readBuffer = (void *)eglGetProcAddress("glGetNamedBufferSubData");
-    PFNGLCLEARTEXIMAGEPROC clear = (void *)eglGetProcAddress("glClearTexImage");
-    PFNGLBINDTEXTUREUNITPROC bind = (void *)eglGetProcAddress("glBindTextureUnit");
-    PFNGLVIEWPORTPROC viewport = (void *)eglGetProcAddress("glViewport");
-    PFNGLFINISHPROC finish = (void *)eglGetProcAddress("glFinish");
+    error = (void *)eglGetProcAddress("glGetError");
+    readTexture = (void *)eglGetProcAddress("glGetTextureImage");
+    clear = (void *)eglGetProcAddress("glClearTexImage");
+    deleteArrays = (void *)eglGetProcAddress("glDeleteVertexArrays");
+    attribute = (void *)eglGetProcAddress("glVertexAttribIPointer");
     hz_setup(eglGetProcAddress, load, report, argv[1]);
     assert(hz.available == 1);
-    enum { W = 161, H = 97, CELL = 976 * 2048 + 992 };
-    float scene[152] = {0}, pixels[H][W][4];
-    scene[64] = scene[69] = 1.0f;
-    scene[75] = -1.0f;
-    scene[132] = -128;
-    scene[134] = 64;
     hz_select(2);
-    // Use the same shader include as the real MapChunk vertex path.
-    PFNGLTEXTURESTORAGE3DPROC storage = (void *)eglGetProcAddress("glTextureStorage3D");
-    PFNGLDRAWARRAYSPROC draw = (void *)eglGetProcAddress("glDrawArrays");
-    GLuint atlas, capture = glCreateProgram(), vertex = compile(GL_VERTEX_SHADER, "fixture.vert");
+
+    fixture = glCreateProgram();
+    GLuint vertex = compile(GL_VERTEX_SHADER, "fixture.vert");
     assert(vertex);
-    glAttachShader(capture, vertex);
-    glLinkProgram(capture);
-    glUseProgram(capture);
+    glAttachShader(fixture, vertex);
+    glLinkProgram(fixture);
+    PFNGLTEXTURESTORAGE3DPROC storage = (void *)eglGetProcAddress("glTextureStorage3D");
     glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &atlas);
-    storage(atlas, 6, GL_RGBA8, 32, 32, 1);
+    storage(atlas, 1, GL_RGBA8, 32, 32, 1);
     const unsigned white = 0xffffffff;
-    clear(atlas, 5, GL_RGBA, GL_UNSIGNED_BYTE, &white);
-    bind(0, atlas);
-    glUniform1i(glGetUniformLocation(capture, "auTerrainCapture"), HZ_IMAGE_UNIT);
-    GLint on = glGetUniformLocation(capture, "uHookCapture"), origin = glGetUniformLocation(capture, "uHookCacheOrigin");
-    hz_capture(capture, on, origin, 1, scene); // starts loading, records nothing
-    assert(hz.loaded && hz.moving);
-    settle();
-    hz_capture(capture, on, origin, 1, scene);
-    glBindVertexArray(hz.vao);
-    assert(resize(W, H));
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, hz.fbo);
-    viewport(0, 0, W, H);
-    glEnable(GL_RASTERIZER_DISCARD);
-    draw(GL_POINTS, 0, 2);
-    glDisable(GL_RASTERIZER_DISCARD);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glUseProgram(0);
-    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    GLuint captured = 0;
-    readBuffer(hz.buf[OBS], CELL * 4, 4, &captured);
-    assert(!error());
-    assert(captured == ((1090u << 16) | 0x7c00u));
-    unsigned input[BASE / 2048] = {0};
-    for (int i = 958; i < 1018; i++)
-        input[i] = (1090u << 16) | 0x7c00u;
-    // Rows at 256, 768, 1536 and 3072 blocks, in four distinct LOD bands.
-    int rows[] = {976, 848, 656, 272};
-    for (int i = 0; i < 4; i++)
-        glNamedBufferSubData(hz.buf[OBS], rows[i] * sizeof input, sizeof input, input);
-    GLuint depth;
+    clear(atlas, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    ground(0, 8, 32);
+    ground(1, 4, 16); // the same chunk after an edit
+    ground(2, 8, 31);
+
+    // High above the ground, looking down at 45 degrees along -z.
+    const float c = 0.70710678f;
+    scene[132] = 16;
+    scene[133] = 40 + 260;
+    scene[134] = 16;
+    scene[64] = 1;
+    scene[69] = c;
+    scene[73] = -c; // up = (0, c, -c), forward = (0, -c, -c)
+    scene[70] = c * 0.9999f;
+    scene[74] = c * 0.9999f;
+    scene[71] = -c;
+    scene[75] = -c;
+    scene[78] = -0.2f;
+    scene[137] = -c;
+    scene[138] = -c;
     glCreateTextures(GL_TEXTURE_2D, 1, &depth);
     glTextureStorage2D(depth, 1, GL_R32F, W, H);
-    bind(2, depth);
+    glBindTextureUnit(2, depth);
     float one = 1, zero = 0;
     clear(depth, 0, GL_RED, GL_FLOAT, &one);
-    viewport(0, 0, W, H);
+    glViewport(0, 0, W, H);
+
+    // Many chunks in one frame: each mesh is recorded once, also when it comes without its start.
+    for (int i = 0; i < 1500; i++) {
+        for (int z = -TILES / 2; z < TILES / 2; z++)
+            for (int x = -TILES / 2; x < TILES / 2; x++)
+                chunk(0, x, 1, z, x & 1 && i > 200 ? 600 : 0);
+        render();
+        if (hz.recorded >= TILES * TILES)
+            i = i < 1480 ? 1480 : i;
+        usleep(1000);
+    }
+    printf("%d meshes recorded for %d chunks, error %x\n", hz.recorded, TILES * TILES, error());
+    assert(hz.recorded == TILES * TILES && !error());
+    assert(hw_flush(60));
+
+    // Everything shown by the game is left to it, what it leaves out in a frame is drawn.
+    settle();
+    int all = count_pixels();
+    assert(all > W * H / 4);
+    for (int i = 0; i < H; i++)
+        for (int j = 0; j < W; j++)
+            if (pixels[i][j][3] > 0) {
+                unsigned color = (unsigned)pixels[i][j][0], info = (unsigned)pixels[i][j][1];
+                assert(color == 255 && (info >> 17 & 15) == 15 && !(info & 0x210000)); // red, open sky, a plain face
+            }
+    for (int z = -TILES / 2; z < TILES / 2; z++)
+        for (int x = -TILES / 2; x < TILES / 2; x++)
+            chunk(0, x, 1, z, 0);
+    render();
+    int shown = count_pixels();
+    printf("%d pixels alone, %d with every chunk drawn by the game\n", all, shown);
+    assert(shown == 0);
+    // Seen from high up the game draws a small disc. Every pixel outside of it is still covered.
+    int inside = 0;
+    for (int z = -TILES / 2; z < TILES / 2; z++)
+        for (int x = -TILES / 2; x < TILES / 2; x++)
+            if (abs(x) < 6 && z < -4 && z > -14)
+                chunk(0, x, 1, z, 0), inside++;
+    render();
+    static float full[H][W][4];
+    count_pixels();
+    memcpy(full, pixels, sizeof full);
+    render();
+    assert(count_pixels() == all);
+    int gaps = 0, native = 0;
+    for (int i = 0; i < H; i++)
+        for (int j = 0; j < W; j++) {
+            if (!(pixels[i][j][3] > 0))
+                continue;
+            float d = pixels[i][j][3], nx = ((float)j + 0.5f) / W * 2 - 1, ny = ((float)i + 0.5f) / H * 2 - 1;
+            float x = (scene[132] + d * nx) / 32, z = (scene[134] + d * (-c - ny * c)) / 32;
+            int border = fabsf(x - roundf(x)) < 0.1f || fabsf(z - roundf(z)) < 0.1f;
+            int game = fabsf(floorf(x)) < 6 && floorf(z) < -4 && floorf(z) > -14;
+            native += !border && game && !(full[i][j][3] > 0);
+            gaps += !border && !game && !(full[i][j][3] > 0);
+        }
+    printf("from above: %d chunks by the game cover %d pixels, %d gaps around them\n", inside, native, gaps);
+    assert(native > 100 && gaps == 0);
+
+    // The game's state survives.
     glEnable(GL_CULL_FACE);
     glEnablei(GL_SCISSOR_TEST, 0);
     glEnablei(GL_BLEND, 0);
     glDepthMask(GL_FALSE);
     glColorMaski(0, 1, 0, 1, 0);
-    assert(!error());
-    GLuint texture = hz_render(1, scene, 2, 96, 4096);
-    assert(texture && !error());
-    GLuint cmd[4][4];
-    readBuffer(hz.buf[COMMANDS], 0, sizeof cmd, cmd);
-    for (int i = 0; i < 4; i++) {
-        printf("LOD %d: %u merged boxes\n", i, cmd[i][1]);
-        assert(cmd[i][1] > 0 && cmd[i][1] < 60);
-    }
-    readTexture(texture, 0, GL_RGBA, GL_FLOAT, sizeof pixels, pixels);
-    int hits = 0;
-    for (int i = 0; i < H; i++)
-        for (int j = 0; j < W; j++)
-            if (pixels[i][j][3] > 0) {
-                assert(pixels[i][j][0] > 0.5 && pixels[i][j][1] == 0);
-                hits++;
-            }
-    assert(hits > 0 && hits < W * H);
-    assert(glIsEnabled(GL_CULL_FACE) && glIsEnabledi(GL_SCISSOR_TEST, 0) && glIsEnabledi(GL_BLEND, 0));
-    GLboolean mask[4];
+    assert(render() && !error());
+    GLboolean mask[4], writes;
     glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask);
-    assert(mask[0] && !mask[1] && mask[2] && !mask[3]);
-    assert(!glIsEnabled(GL_DEPTH_TEST));
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &writes);
+    assert(mask[0] && !mask[1] && mask[2] && !mask[3] && !writes && !glIsEnabled(GL_DEPTH_TEST));
+    assert(glIsEnabled(GL_CULL_FACE) && glIsEnabledi(GL_SCISSOR_TEST, 0) && glIsEnabledi(GL_BLEND, 0));
+
+    // Nothing in front of the scene.
     clear(depth, 0, GL_RED, GL_FLOAT, &zero);
-    finish();
-    assert(hz_render(2, scene, 2, 96, 4096) == texture);
-    readBuffer(hz.buf[COMMANDS], 0, sizeof cmd, cmd);
-    for (int i = 0; i < 4; i++)
-        assert(!cmd[i][1]);
-    assert(!error());
-    settle();
-    hz_select(0);
-    assert(hz_render(3, scene, 2, 96, 4096) == 0);
-    hz_select(2);
-    load_world(scene + 132);
-    settle();
-    GLuint sample = 0;
-    readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
-    assert(sample == input[992]);
-
-    // A lower column behind something nearer: the old top may only be culled, so it stays.
-    GLuint lower = (1050u << 16) | 31u;
-    glNamedBufferSubData(hz.buf[OBS], CELL * 4, 4, &lower);
-    assert(hz_render(4, scene, 2, 96, 4096));
-    readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
-    assert(sample == input[992]);
-    // The same column once the sky shows where the old top was: it is gone.
+    assert(render() && count_pixels() == 0);
     clear(depth, 0, GL_RED, GL_FLOAT, &one);
-    glNamedBufferSubData(hz.buf[OBS], CELL * 4, 4, &lower);
-    assert(hz_render(40, scene, 2, 96, 4096));
-    readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
-    assert(sample == lower);
-    settle();
 
-    // The window follows the camera and what stays inside it keeps its place in the world.
-    int x = hz.x;
-    scene[132] += 1024;
-    assert(hz_render(80, scene, 2, 96, 4096) && hz.moving);
-    settle();
-    assert(hz.x == x + 1024);
-    readBuffer(hz.buf[ATLAS], (CELL - 256) * 4, 4, &sample);
-    assert(sample == lower);
-    // Far away nothing is known. Coming back restores it from the region files.
-    scene[132] += 20000;
-    assert(hz_render(120, scene, 2, 96, 4096));
-    settle();
-    readBuffer(hz.buf[ATLAS], (CELL - 256) * 4, 4, &sample);
-    assert(!sample);
-    scene[132] -= 21024;
-    assert(hz_render(160, scene, 2, 96, 4096));
-    settle();
-    assert(hz.x == x);
-    readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
-    assert(sample == lower);
+    // The fog may move out to the end of the known terrain, about 600 blocks away.
+    for (int i = 0; i < 200; i++)
+        render();
+    for (int i = 0; i < HZ_SECTORS; i++)
+        assert(hz_reach()[i] > 480 && hz_reach()[i] < 1000);
 
-    // A chunk near the camera is drawn while Hytale has not shown it, and left to Hytale after.
-    {
-        GLuint near = (1050u << 16) | 31u, cells[8] = {near, near, near, near, near, near, near, near};
-        int x = ((int)scene[132] - hz.x) / 4, z = ((int)scene[134] - 64 - hz.z) / 4;
-        glNamedBufferSubData(hz.buf[ATLAS], (z * 2048 + (x & ~7)) * 4, sizeof cells, cells);
-        assert(hz_render(161, scene, 2, 96, 4096));
-        readBuffer(hz.buf[COMMANDS], 0, sizeof cmd, cmd);
-        unsigned before = cmd[0][1];
-        glNamedBufferSubData(hz.buf[OBS], (z * 2048 + x) * 4, 4, &near);
-        assert(hz_render(191, scene, 2, 96, 4096));
-        readBuffer(hz.buf[COMMANDS], 0, sizeof cmd, cmd);
-        printf("near chunk: %u boxes, then %u\n", before, cmd[0][1]);
-        assert(before == cmd[0][1] + 1);
-        for (int i = 0; i < 4; i++) // still loaded when it is out of sight
-            assert(hz_render(221 + 30 * i, scene, 2, 96, 4096));
-        readBuffer(hz.buf[COMMANDS], 0, sizeof cmd, cmd);
-        assert(before == cmd[0][1] + 1 && !error());
-        settle();
+    // Files: another slot is empty, this one comes back, also after a long journey.
+    hz_select(3);
+    settle();
+    assert(count_pixels() == 0);
+    hz_select(2);
+    settle();
+    int back = count_pixels();
+    printf("%d pixels after loading\n", back);
+    assert(back == all);
+    scene[132] += 40000;
+    settle();
+    assert(count_pixels() == 0);
+    scene[132] -= 40000;
+    settle();
+    assert(count_pixels() == all);
+
+    // An edit replaces the ground: half of the chunk is gone, the rest lies lower.
+    int before = hz.recorded;
+    for (int i = 0; i < 3; i++) {
+        chunk(1, 0, 1, -9, 0);
+        render();
     }
-
-    // Terrain known without a gap from the native radius to 600 blocks in every direction.
-    {
-        GLuint disc = (1050u << 16) | 31u;
-        int cx = ((int)scene[132] - hz.x) / 4, cz = ((int)scene[134] - hz.z) / 4;
-        static unsigned rowOf[2048];
-        for (int i = -150; i <= 150; i++) {
-            int half = (int)sqrtf(150.f * 150 - i * i);
-            for (int j = 0; j <= 2 * half; j++)
-                rowOf[j] = disc;
-            glNamedBufferSubData(hz.buf[OBS], ((cz + i) * 2048 + cx - half) * 4, (2 * half + 1) * 4, rowOf);
-        }
-        for (int i = 0; i < 200; i++) {
-            assert(hz_render(400 + i, scene, 2, 96, 4096));
-            finish();
-        }
-        for (int i = 0; i < HZ_SECTORS; i++)
-            assert(hz_reach()[i] > 540 && hz_reach()[i] < 640);
-        settle();
-    }
+    assert(hz.recorded == before + 1);
+    settle();
+    hw_lock();
+    HwNode *edited = NULL;
+    for (HwNode *n = hw_nodes(0); n; n = n->next)
+        if (n->x == 0 && n->y == 1 && n->z == -9)
+            edited = n;
+    printf("edited chunk: %d surfels, height %d\n", edited ? edited->data.total : -1, edited && edited->data.total ? hv_y(edited->data.surfels) : -1);
+    assert(edited && edited->data.total == 16 * 32 && hv_y(edited->data.surfels) == 3);
+    hw_unlock();
 
     // The Ctrl+F9 view: the frame on the left, the cache alone on the right although nearer
     // terrain hides it in the scene, the map below, and the game's state as it was.
     enum { CW = 640, CH = 360 };
-    static unsigned char view[CH][CW][4];
-    GLuint window, windowTexture, bound = 0;
+    static unsigned char view_[CH][CW][4];
+    GLuint window, windowTexture;
+    GLint bound = 0, after = 0, port[4];
     glCreateFramebuffers(1, &window);
     glCreateTextures(GL_TEXTURE_2D, 1, &windowTexture);
     glTextureStorage2D(windowTexture, 1, GL_RGBA8, CW, CH);
     glNamedFramebufferTexture(window, GL_COLOR_ATTACHMENT0, windowTexture, 0);
     const unsigned blue = 0xffff0000;
     clear(windowTexture, 0, GL_RGBA, GL_UNSIGNED_BYTE, &blue);
-    glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, (GLint *)&bound);
-    scene[138] = -1;
-    scene[133] = 60;
-    assert(hz_compare(window, 600, scene, CW, CH, 96, 4096));
-    assert(!error());
-    GLint after = 0, port[4];
+    glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, &bound);
+    clear(depth, 0, GL_RED, GL_FLOAT, &zero);
+    for (int i = 0; i < 3; i++) {
+        render();
+        clear(windowTexture, 0, GL_RGBA, GL_UNSIGNED_BYTE, &blue);
+        assert(hz_compare(window, frame - 1, scene, CW, CH, 96, 4096) && !error());
+    }
     glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, &after);
     glGetIntegerv(GL_VIEWPORT, port);
-    assert((GLuint)after == bound && port[2] == W && port[3] == H);
+    assert(after == bound && port[2] == W && port[3] == H);
     assert(glIsEnabled(GL_CULL_FACE) && glIsEnabledi(GL_SCISSOR_TEST, 0) && glIsEnabledi(GL_BLEND, 0));
-    readTexture(windowTexture, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof view, view);
+    readTexture(windowTexture, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof view_, view_);
     int game = 0, cache = 0, map = 0;
     for (int i = 0; i < CH; i++)
         for (int j = 0; j < CW; j++) {
-            unsigned char *c = view[i][j];
-            int known = c[2] > 60 && !c[0] && !c[1];
-            game += i > CH / 2 && j < CW / 2 && c[2] == 255 && !c[0];
-            cache += i > CH / 2 && j > CW / 2 && known;
-            map += i < CH / 2 && known;
+            unsigned char *p = view_[i][j];
+            int red = p[0] > 60 && p[1] < 30 && p[2] < 30;
+            game += i > CH / 2 && j < CW / 2 && p[2] == 255 && !p[0];
+            cache += i > CH / 2 && j > CW / 2 && red;
+            map += i < CH / 2 && red;
         }
-    printf("compare view: %d game, %d cache, %d map pixels\n", game, cache, map);
-    assert(game > 40000 && cache > 5000 && map > 2000);
     if (getenv("HZ_VIEW")) {
         FILE *f = fopen(getenv("HZ_VIEW"), "wb");
         fprintf(f, "P6 %d %d 255\n", CW, CH);
         for (int i = CH - 1; i >= 0; i--)
             for (int j = 0; j < CW; j++)
-                fwrite(view[i][j], 1, 3, f);
+                fwrite(view_[i][j], 1, 3, f);
         fclose(f);
     }
+    printf("compare view: %d game, %d cache, %d map pixels\n", game, cache, map);
+    assert(game > 30000 && cache > 5000 && map > 1000);
 
+    // The session slot starts empty every time.
+    clear(depth, 0, GL_RED, GL_FLOAT, &one);
     hz_select(1);
-    load_world(scene + 132);
+    for (int i = 0; i < 60; i++) {
+        chunk(0, 0, 1, -9, 0);
+        render();
+        usleep(1000);
+    }
     settle();
-    readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
-    assert(!sample && !error());
-    puts("PASS: coverage, indirect rendering, GL state, streaming, persistence, hidden tops, compare view, native chunks, reach, terrain edits and isolated slots");
+    assert(count_pixels() > 0);
+    hz_select(0);
+    assert(!hz_render(frame++, scene, 2, 96, 4096));
+    hz_select(1);
+    settle();
+    assert(count_pixels() == 0 && !error());
+    hz_select(0);
+    puts("PASS: recording, native chunks, view from above, GL state, occlusion, reach, files, edits, compare view, slots");
 }

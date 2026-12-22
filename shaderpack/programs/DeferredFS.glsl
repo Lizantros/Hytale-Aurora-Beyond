@@ -280,11 +280,18 @@ void main()
             if (distant.a > 0.0) {
                 vec3 ray = mat3(InvViewMatrix) * AU_ViewPosition(texCoords, distant.a);
                 vec3 distantNormal;
-                vec3 distantAlbedo = AU_DistantAlbedo(distant, distantNormal);
+                float distantSky;
+                bool distantWater, distantLeaves;
+                vec3 distantAlbedo = AU_DistantAlbedo(distant, distantNormal, distantSky, distantWater, distantLeaves);
                 distantAlbedo = mix(vec3(GetLuminance(distantAlbedo)), distantAlbedo, AU_ALBEDO_SATURATION) * AU_ALBEDO_MULT;
                 // The same light and fog as the native terrain it continues.
-                vec3 far = AU_DoLighting(distantAlbedo, distantNormal, ray, 1.0, vec3(0.0), GetCloudShadow(ray), 1.0,
-                                         0, 0.0, 0.0, 0.25, false);
+                vec3 far = AU_DoLighting(distantAlbedo, distantNormal, ray, distantSky, vec3(0.0), GetCloudShadow(ray), 1.0,
+                                         distantLeaves ? 2 : 0, 0.0, 0.0, 0.25, false);
+                if (distantWater) {
+                    vec3 ahead = normalize(ray), bounce = vec3(ahead.x, max(-ahead.y, 0.0), ahead.z);
+                    float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(-ahead.y, 0.0, 1.0), 5.0);
+                    far = mix(far * 0.6, GetSky(bounce.y, dot(bounce, sunVec), 0.5, true, false), fresnel);
+                }
                 DoAUFog(far, ray, GetDither(gl_FragCoord.xy), 1.0);
                 outColor = vec4(far, 0.0);
                 return;

@@ -21,6 +21,7 @@
 
 #if AU_HAS_HORIZONS
 #include "horizons.h"
+#include "horizon_voxels.h"
 #endif
 
 #ifndef AU_HAS_DLSS
@@ -399,11 +400,65 @@ static void expand(Str *out, const char *text, int depth)
     }
 }
 
+#if AU_HAS_HORIZONS
+static int horizonSlot;
+
+// With the shaderpack off, Horizons only needs a few lines in the game's own shaders: distant
+// terrain in the lighting, nothing of the sky in front of it, and the fog moved behind it.
+static char *build_vanilla(const char *orig, const char *name)
+{
+    int lighting = !strcmp(name, "DeferredFS"), terrain = !strcmp(name, "MapChunkVS"), quads = !strcmp(name, "BasicFS");
+    if (!horizonSlot || (!lighting && !terrain && !quads && strcmp(name, "SkyFS") && strcmp(name, "CloudsFS"))) return NULL;
+    static const char fogArgument[] = "FogBackColor.rgb, FogParams,";
+    const char *entry = NULL, *open = NULL, *at = orig, *fog = strstr(orig, fogArgument), *miss = NULL;
+    while ((at = strstr(at, "void main()"))) entry = at++;
+    if (!entry || !(open = strchr(entry, '{'))) return NULL;
+    if ((lighting || terrain) && (!fog || fog < open || !strstr(orig, "vec4 FogParams;"))) return NULL;
+    if (lighting) {
+        // The branch for the sky.
+        at = open;
+        while ((at = strstr(at, "discard;"))) miss = at++;
+        if (!miss || miss < fog) return NULL;
+    }
+    char *extra = read_file("horizons\\vanilla.glsl", NULL);
+    if (!extra) return NULL;
+    Str out = {0};
+    str_add(&out, orig, (size_t)(entry - orig));
+    if (lighting || terrain) str_cstr(&out, "\n#define AU_HORIZON_FOG\n");
+    if (lighting) str_cstr(&out, "#define AU_HORIZON_SURFACE\n");
+    if (terrain) str_cstr(&out, "#define AU_HORIZON_VERTEX\n");
+    str_cstr(&out, extra);
+    free(extra);
+    str_cstr(&out, "\n");
+    str_add(&out, entry, (size_t)(open + 1 - entry));
+    if (quads) str_cstr(&out, "\n    if (gl_FragCoord.z > 0.9995 && auHorizonCovers()) discard;\n"); // sun and moon
+    else if (!lighting && !terrain) str_cstr(&out, "\n    if (auHorizonCovers()) discard;\n");
+    at = open + 1;
+    if (fog && (lighting || terrain)) {
+        str_add(&out, at, (size_t)(fog - at));
+        str_cstr(&out, "FogBackColor.rgb, auFogParams(positionFromCameraWS),");
+        at = fog + sizeof(fogArgument) - 1;
+    }
+    if (miss) {
+        str_add(&out, at, (size_t)(miss - at));
+        str_cstr(&out, "if (!auHorizon(texCoords, outColor)) discard;");
+        at = miss + strlen("discard;");
+    }
+    str_cstr(&out, at);
+    return out.p;
+}
+#endif
+
 // Builds the replacement source for runtime source `orig` identified as entry `idx`.
 // Returns NULL when there is no override file.
 static char *build_override(const char *orig, int idx)
 {
-    if (idx < 0 || !g_enabled) return NULL;
+    if (idx < 0) return NULL;
+#if AU_HAS_HORIZONS
+    if (!g_enabled) return build_vanilla(orig, g_index[idx].name);
+#else
+    if (!g_enabled) return NULL;
+#endif
     char rel[128];
     snprintf(rel, sizeof(rel), "programs\\%s.glsl", g_index[idx].name);
     char *main = read_file(rel, NULL);
@@ -528,8 +583,10 @@ typedef struct {
     GLint locGICompact, locGISourceSize, locGIPreviousInverse, locGIPreviousDepth;
     GLint locVoxGeo, locVoxCol;
 #if AU_HAS_HORIZONS
-    GLint locCapture, locOrigin, locHorizon, locHorizonValid, locHorizonReach;
+    GLint locHorizon, locHorizonValid, locHorizonReach;
     int reachFrame;
+    int meshKind;        // Horizons: HV_MESH_* of a terrain program, -1 for others
+    int modelUniform;    // its uModelMatrix in uni, -1 until seen
 #endif
     GLint locNativeEmission;
     GLint locMaterialLOD;
@@ -1234,12 +1291,14 @@ static ProgRec *g_matProgRec;
 static int terrainRecording;
 static uint64_t terrainDraws, terrainVertices;
 #if AU_HAS_HORIZONS
-static int horizonSlot, horizonNear, horizonFar, horizonFrame = -1;
+static int horizonNear, horizonFar, horizonFrame = -1;
 static int horizonCompare; // Ctrl+F9 view
 static GLuint horizonImage;
 #endif
 #if AU_HAS_HORIZONS
 static int g_frame, g_meshDump;
+static int horizon_mesh_kind(const ProgRec *p);
+static void horizon_mesh(ProgRec *p, GLsizei count, const void *indices);
 static void mesh_dump_draw(ProgRec *p, GLsizei count, GLenum type, const void *indices, const float *scene);
 #endif
 static unsigned g_draws; // the game's draw calls since the last FPS line
@@ -1276,6 +1335,10 @@ AU_GL_EXPORT void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum typ
         mesh_dump_draw(program, count, type, indices, g_temporalFrame == g_frame ? g_temporalScene : NULL);
 #endif
     terrain_draw(program,count,1);
+#if AU_HAS_HORIZONS
+    if (horizonSlot && program && program->linked && program->extrasChecked && program->meshKind >= 0 && type == 0x1405 /* GL_UNSIGNED_INT */)
+        horizon_mesh(program, count, indices);
+#endif
     share_draw_capture();
     if (g_matProgRec) materials_draw_check();
     if (g_dlssPending && dlss_present()) return;
@@ -1765,6 +1828,43 @@ static int horizon_native(const float *scene)
 #include "mesh_dump.h"
 #endif
 
+#if AU_HAS_HORIZONS
+// Which terrain mesh a program draws, from the variant the game compiled.
+static int horizon_mesh_kind(const ProgRec *p)
+{
+    if (strcmp(p->pname, "MapChunkFS")) return -1;
+    for (int i = 0; i < p->nsh; i++) {
+        const char *source = p->sh[i].type == GL_VERTEX_SHADER ? p->sh[i].orig : NULL;
+        if (!source || strstr(source, "#define ANIMATED 1") || strstr(source, "#define USE_SCENE_DATA_OVERRIDE 1")) continue;
+        if (strstr(source, "#define ALPHA_BLEND 1")) return HV_MESH_FLUIDS;
+        if (!strstr(source, "#define DEFERRED 1")) continue;
+        return strstr(source, "#define ALPHA_TEST 1") ? HV_MESH_MODELS : HV_MESH_BLOCKS;
+    }
+    return -1;
+}
+
+// Lets Horizons record the mesh of a terrain draw.
+static void horizon_mesh(ProgRec *p, GLsizei count, const void *indices)
+{
+    if (g_temporalFrame != g_frame) return;
+    if (p->modelUniform < 0)
+        for (int i = 0; i < p->nuni; i++)
+            if (p->uni[i].fn == U_M4 && !strcmp(p->uni[i].name, "uModelMatrix")) p->modelUniform = i;
+    if (p->modelUniform < 0 || !p->uni[p->modelUniform].data) return;
+    GLuint atlas = 0;
+    static int atlasFrame = -1;
+    if (atlasFrame != g_frame) {
+        GLint unit = 0; // a sampler the game never sets reads unit 0
+        for (int i = 0; i < p->nuni; i++)
+            if (p->uni[i].fn == U_1I && p->uni[i].data && !strcmp(p->uni[i].name, "uTexture")) unit = *(GLint *)p->uni[i].data;
+        if (unit < 0 || unit >= MAX_UNITS || g_units[unit].target != 0x8C1A /* GL_TEXTURE_2D_ARRAY */ || !(atlas = g_units[unit].tex)) return;
+        atlasFrame = g_frame;
+    }
+    hz_mesh(g_frame, p->meshKind, g_temporalScene, (const float *)p->uni[p->modelUniform].data, atlas, count, (size_t)indices);
+}
+
+#endif
+
 static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances)
 {
     g_draws++;
@@ -1776,19 +1876,13 @@ static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances)
 #if AU_HAS_HORIZONS
     if (!horizonSlot) return;
     const float *scene = g_temporalFrame == g_frame ? g_temporalScene : NULL;
-    if (p->locCapture >= 0) {
-        static int ready, lastFrame = -1;
-        static GLuint lastProgram;
+    if (p->meshKind >= 0) {
+        static int ready;
         if (!ready) {
             char directory[MAX_PATH];
             au_to_utf8(directory,sizeof directory,g_packDir);
             hz_setup(real_wglGetProcAddress,read_file,logf_,directory);
             ready = 1;
-        }
-        if (scene && (lastFrame != g_frame || lastProgram != g_curProg)) {
-            hz_capture(g_curProg,p->locCapture,p->locOrigin,g_frame,scene);
-            lastFrame = g_frame;
-            lastProgram = g_curProg;
         }
     }
     if (p->locHorizonReach >= 0 && p->reachFrame != g_frame) {
@@ -2862,14 +2956,13 @@ static void check_extras(GLuint prog, ProgRec *p)
     if (p->locPreviousVP >= 0 || p->locSceneJitter >= 0 || p->locHistoryValid >= 0) p->hasExtras = 1;
     if (p->locJitter >= 0) p->hasExtras = 1;
 #if AU_HAS_HORIZONS
-    p->locCapture = r_glGetUniformLocation(prog,"uHookCapture");
-    p->locOrigin = r_glGetUniformLocation(prog,"uHookCacheOrigin");
+    p->meshKind = horizon_mesh_kind(p);
+    p->modelUniform = -1;
     p->locHorizon = r_glGetUniformLocation(prog,"uHookHorizon");
     p->locHorizonValid = r_glGetUniformLocation(prog,"uHookHorizonValid");
     p->locHorizonReach = r_glGetUniformLocation(prog,"uHookHorizonReach");
     p->reachFrame = -1;
     if (p->locHorizon >= 0) r_glUniform1i(p->locHorizon,HORIZON_UNIT);
-    if (p->locCapture >= 0) r_glUniform1i(r_glGetUniformLocation(prog,"auTerrainCapture"),HZ_IMAGE_UNIT);
 #endif
     p->locVoxGeo = r_glGetUniformLocation(prog, "auVoxGeo");
     p->locVoxCol = r_glGetUniformLocation(prog, "auVoxCol");
