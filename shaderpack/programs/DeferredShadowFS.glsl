@@ -159,6 +159,12 @@ void main()
 #endif
     if (cascade >= 0) {
 
+#if USE_CLEAN_BACKFACES && AU_FAST_SAMPLING
+    backLit = useCleanShadowBackfaces && dot(normalWS, lightDir) >= 0.0;
+    if (backLit) visibility = 0.0;
+    else
+#endif
+    {
     vec3 uvw = positionLS.xyz * 0.5 + 0.5;
     const float cascadeScale = 1.0 / float(CASCADE_COUNT);
     uvw.x = uvw.x * cascadeScale + cascadeScale * float(cascade);
@@ -208,14 +214,19 @@ void main()
 #endif
     visibility = 0.0;
     if (blockerFrac < 0.95) {
-        for (int i = 0; i < AU_SHADOW_SAMPLES; i++) {
-            float r = sqrt((float(i) + 0.5) / float(AU_SHADOW_SAMPLES));
+        int taps = AU_SHADOW_SAMPLES;
+#if AU_FAST_SAMPLING && AU_TAA
+        if (cascade > 0 || max(filterRadius.x, filterRadius.y) <= 1.0)
+            taps = min(taps, 16);
+#endif
+        for (int i = 0; i < taps; i++) {
+            float r = sqrt((float(i) + 0.5) / float(taps));
             float a = float(i) * 2.39996323 + rot;
             vec2 o = vec2(cos(a), sin(a)) * r * filterRadius * texel;
             vec2 suv = vec2(clamp(uvw.x + o.x, cascadeMinX, cascadeMaxX), uvw.y + o.y);
             visibility += texture(uShadowMap, vec3(suv, uvw.z - 0.0001));
         }
-        visibility /= float(AU_SHADOW_SAMPLES);
+        visibility /= float(taps);
     }
     // Nearly every blocker-search sample occluded: the point is deep in shadow. A wide penumbra
     // (from a far blocker) would otherwise smear a one-texel corner leak into a lit band.
@@ -237,6 +248,8 @@ void main()
         visibility *= smoothstep(0.1, 0.16, -dot(faceN, lightDir));
     }
 #endif
+
+    } // Preserve border fade and far shadows even on backfaces.
 
     // Fade out at the edge of the last cascade - only out where the shadow range ends; nearby
     // points can land in the last cascade too, and fading them lit drew moving light strips.

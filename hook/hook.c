@@ -526,7 +526,7 @@ typedef struct {
     int usesGI;
     int giDenoise, giTemporal, giLegacy;
     int giCompact, giLights;
-    GLint locPTPass, locLocalLightTiles;
+    GLint locPTPass, locLocalLightTiles, locScatter;
     int usesDlss;
     GLint locDlssActive, locDlssRR;
     GLint locMaterials;      // uHookMaterials (terrain): per-tile block materials
@@ -1686,9 +1686,18 @@ static void gi_draw(GLenum mode, GLint first, GLsizei count)
         profile_use("GI local light culling");
         r_glUniform1i(program->locLocalLightTiles, 2);
         r_glUniform1i(program->locPTPass, 2);
+        int scatter = program->locScatter >= 0 && viewport[2] >= 32 && viewport[3] >= 32;
+        if (scatter) r_glUniform1i(program->locScatter, 1);
         setViewport(0, 0, 32, 2048);
         r_glDrawArrays(mode, first, count);
         r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        if (scatter) {
+            r_glUniform1i(program->locScatter, 2);
+            setViewport(0, 0, 32, 32);
+            r_glDrawArrays(mode, first, count);
+            r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            r_glUniform1i(program->locScatter, 0);
+        }
         setViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
         if (scissor) enable(0x0c11);
     }
@@ -2656,6 +2665,7 @@ static void check_extras(GLuint prog, ProgRec *p)
         {"auGIRaw", GI_TEX_RAW_RAD}, {"auGIRawPos", GI_TEX_RAW_POS}, {"auGIRawLight", GI_TEX_RAW_LIGHT}};
     p->usesGI = 0;
     p->locPTPass = r_glGetUniformLocation(prog, "uHookPTPass");
+    p->locScatter = r_glGetUniformLocation(prog, "uHookScatter");
     p->locLocalLightTiles = r_glGetUniformLocation(prog, "uHookLocalLightTiles");
     p->giDenoise = r_glGetUniformLocation(prog, "auGIRaw") >= 0;
     p->giTemporal = r_glGetUniformLocation(prog, "auGIHist") >= 0;
