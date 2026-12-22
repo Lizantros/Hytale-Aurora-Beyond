@@ -10,3 +10,4 @@ void hz_setup(HzProc (*get)(const char *), char *(*read)(const char *, size_t *)
 void hz_select(int slot);
 void hz_capture(unsigned program, int capture, int origin, int frame, const float *scene);
 unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius, int farRadius);
+int hz_compare(unsigned target, int frame, const float *scene, int w, int h, int nearRadius, int farRadius);

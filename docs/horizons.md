@@ -19,6 +19,10 @@ This requires a successful DLSS probe, keeps the existing Frame Generation multi
 
 **World isolation is manual.** Use Off before changing world, server or dimension, including in the same game process. Select a fresh Session or the matching World A–D slot only after entering the intended world. The hook has no reliable world identifier. Reusing a slot can mix terrain from different worlds. Session data is discarded on switching away or exiting. World A–D store region files in the folders horizons-2 through horizons-5 in Client/.aurora, next to the shaderpack. The session slot uses horizons-1 and is emptied when it starts. To reset a slot, close the game and remove only its folder. Saves are periodic, so the most recent observations can be lost on exit. Single-file snapshots from the first prototype (horizons-N.bin) are not read.
 
+## Checking the cache
+
+Press **Ctrl+F9** in the world to cover the window with three pictures: the frame the game shows, the same view drawn from the Horizons cache alone at every distance, and a map of the cache seen from above. On the map the white circle is the native terrain radius, the orange one the Horizon distance and the arrow the camera. Checkered areas have not been seen yet. The MAP label turns orange while the window moves to other regions. The cache has no lighting, water or entities, so compare shapes and colors only. Press Ctrl+F9 again to close. Horizons cache must not be Off.
+
 ## How it works
 
 - The generated MapChunk vertex shader samples upward-facing, nonanimated opaque and cutout terrain every 30 rendered frames. It uses the chunk translation and packed block ID, samples the atlas with tint, and selects the highest block in each four-block column. No CPU vertex readback or native geometry replacement is involved.

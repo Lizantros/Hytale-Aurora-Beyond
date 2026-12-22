@@ -20,7 +20,9 @@ static struct {
     int legacyGLSL, slot, available, loaded, x, z, width, height, lastCapture, lastSave, lastRender;
     int moving, nextX, nextZ; // the atlas window is being moved: captures wait
     GLuint buf[NBUF], capture, vao, fbo, color, depth;
-    GLuint reduce, coverage, mesh, terrain;
+    GLuint reduce, coverage, mesh, terrain, compare, compareVao;
+    GLuint shot, shotFbo;
+    int shotW, shotH;
     void *mapped;
     GLsync pending;
     char directory[4096];
@@ -36,6 +38,9 @@ static struct {
     X(glBindFramebuffer, PFNGLBINDFRAMEBUFFERPROC)                                                                \
     X(glBindImageTexture, PFNGLBINDIMAGETEXTUREPROC)                                                              \
     X(glBindVertexArray, PFNGLBINDVERTEXARRAYPROC)                                                                \
+    X(glBindSampler, PFNGLBINDSAMPLERPROC)                                                                        \
+    X(glBindTextureUnit, PFNGLBINDTEXTUREUNITPROC)                                                                \
+    X(glBlitNamedFramebuffer, PFNGLBLITNAMEDFRAMEBUFFERPROC)                                                      \
     X(glCheckNamedFramebufferStatus, PFNGLCHECKNAMEDFRAMEBUFFERSTATUSPROC)                                        \
     X(glClearBufferfv, PFNGLCLEARBUFFERFVPROC)                                                                    \
     X(glClearNamedBufferData, PFNGLCLEARNAMEDBUFFERDATAPROC)                                                      \
@@ -58,6 +63,7 @@ static struct {
     X(glDisable, PFNGLDISABLEPROC)                                                                                \
     X(glDisablei, PFNGLDISABLEIPROC)                                                                              \
     X(glDispatchCompute, PFNGLDISPATCHCOMPUTEPROC)                                                                \
+    X(glDrawArrays, PFNGLDRAWARRAYSPROC)                                                                          \
     X(glEnable, PFNGLENABLEPROC)                                                                                  \
     X(glEnableVertexArrayAttrib, PFNGLENABLEVERTEXARRAYATTRIBPROC)                                                \
     X(glEnablei, PFNGLENABLEIPROC)                                                                                \
@@ -90,13 +96,16 @@ static struct {
     X(glTextureStorage2D, PFNGLTEXTURESTORAGE2DPROC)                                                              \
     X(glUniform1i, PFNGLUNIFORM1IPROC)                                                                            \
     X(glUniform2i, PFNGLUNIFORM2IPROC)                                                                            \
+    X(glUniform2f, PFNGLUNIFORM2FPROC)                                                                            \
+    X(glUniform4i, PFNGLUNIFORM4IPROC)                                                                            \
     X(glUniform3f, PFNGLUNIFORM3FPROC)                                                                            \
     X(glUniformMatrix4fv, PFNGLUNIFORMMATRIX4FVPROC)                                                              \
     X(glUseProgram, PFNGLUSEPROGRAMPROC)                                                                          \
     X(glVertexArrayAttribBinding, PFNGLVERTEXARRAYATTRIBBINDINGPROC)                                              \
     X(glVertexArrayAttribIFormat, PFNGLVERTEXARRAYATTRIBIFORMATPROC)                                              \
     X(glVertexArrayBindingDivisor, PFNGLVERTEXARRAYBINDINGDIVISORPROC)                                            \
-    X(glVertexArrayVertexBuffer, PFNGLVERTEXARRAYVERTEXBUFFERPROC)
+    X(glVertexArrayVertexBuffer, PFNGLVERTEXARRAYVERTEXBUFFERPROC)                                                \
+    X(glViewport, PFNGLVIEWPORTPROC)
 #define DECLARE(name, type) static type name;
 HZ_FUNCTIONS(DECLARE)
 #undef DECLARE
@@ -545,55 +554,73 @@ static void update_atlas(int frame, const float *scene, int depthUnit)
         snapshot(frame);
 }
 
-unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius, int farRadius)
-{
-    if (!hz.loaded || !hz.slot || hz.available != 1 || !scene || depthUnit < 0 || depthUnit >= 32)
-        return 0;
-    GLint vp[4], texture = 0, tw = 0, th = 0;
-    glGetIntegerv(GL_VIEWPORT, vp);
-    int w = vp[2], h = vp[3];
-    if (vp[0] || vp[1] || w <= 0 || h <= 0 || w > 8192 || h > 8192)
-        return 0;
-    glGetIntegeri_v(GL_TEXTURE_BINDING_2D, depthUnit, &texture);
-    if (!texture)
-        return 0;
-    glGetTextureLevelParameteriv(texture, 0, GL_TEXTURE_WIDTH, &tw);
-    glGetTextureLevelParameteriv(texture, 0, GL_TEXTURE_HEIGHT, &th);
-    if (tw != w || th != h || !resize(w, h))
-        return 0;
-    if (hz.lastRender == frame)
-        return hz.color;
-    hz.lastRender = frame;
-    poll_stream(0);
+// The game's GL state that drawing the terrain changes.
+typedef struct {
     GLint prev, vao, framebuffer, indirect, ssbo, indexed[5], func;
     GLint64 starts[5], sizes[5];
-    GLboolean depthMask, mask[4];
-    glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
-    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
-    glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &indirect);
-    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &ssbo);
-    glGetIntegerv(GL_DEPTH_FUNC, &func);
-    glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
-    glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask);
-    GLboolean blend = glIsEnabledi(GL_BLEND, 0), scissor = glIsEnabledi(GL_SCISSOR_TEST, 0);
-    GLboolean cull = glIsEnabled(GL_CULL_FACE), depth = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean depthMask, mask[4], blend, scissor, cull, depth;
+} State;
+
+static void save_state(State *g)
+{
+    glGetIntegerv(GL_CURRENT_PROGRAM, &g->prev);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &g->vao);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &g->framebuffer);
+    glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &g->indirect);
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &g->ssbo);
+    glGetIntegerv(GL_DEPTH_FUNC, &g->func);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &g->depthMask);
+    glGetBooleani_v(GL_COLOR_WRITEMASK, 0, g->mask);
+    g->blend = glIsEnabledi(GL_BLEND, 0);
+    g->scissor = glIsEnabledi(GL_SCISSOR_TEST, 0);
+    g->cull = glIsEnabled(GL_CULL_FACE);
+    g->depth = glIsEnabled(GL_DEPTH_TEST);
     for (int i = 0; i < 5; i++) {
-        glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, i, &indexed[i]);
-        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, i, &starts[i]);
-        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, i, &sizes[i]);
+        glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, i, &g->indexed[i]);
+        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, i, &g->starts[i]);
+        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, i, &g->sizes[i]);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, hz.buf[i]);
     }
-    if (!hz.moving) {
-        if (hz.lastCapture < 0 || frame - hz.lastCapture >= 30)
-            update_atlas(frame, scene, depthUnit);
-        follow(scene + 132, frame);
+}
+
+static void restore_state(const State *g)
+{
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, g->indirect);
+    glBindVertexArray(g->vao);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g->framebuffer);
+    glUseProgram(g->prev);
+    glColorMaski(0, g->mask[0], g->mask[1], g->mask[2], g->mask[3]);
+    glDepthMask(g->depthMask);
+    glDepthFunc(g->func);
+    if (!g->depth)
+        glDisable(GL_DEPTH_TEST);
+    if (g->cull)
+        glEnable(GL_CULL_FACE);
+    if (g->blend)
+        glEnablei(GL_BLEND, 0);
+    if (g->scissor)
+        glEnablei(GL_SCISSOR_TEST, 0);
+    for (int i = 0; i < 5; i++) {
+        if (g->indexed[i] && g->sizes[i] > 0)
+            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, i, g->indexed[i], g->starts[i], g->sizes[i]);
+        else
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, g->indexed[i]);
     }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, g->ssbo);
+}
+
+// Draws the known terrain into hz.color. A negative depthUnit draws all of it, not only what
+// fills the sky of the scene.
+static void draw_view(const float *scene, int w, int h, int depthUnit, int nearRadius, int farRadius)
+{
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    clear_buffer(COVERAGE);
-    glUseProgram(hz.coverage);
-    glUniform1i(glGetUniformLocation(hz.coverage, "sceneDepth"), depthUnit);
-    glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);
+    const GLuint covered = depthUnit < 0 ? 0xffffffffu : 0;
+    glClearNamedBufferData(hz.buf[COVERAGE], GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &covered);
+    if (depthUnit >= 0) {
+        glUseProgram(hz.coverage);
+        glUniform1i(glGetUniformLocation(hz.coverage, "sceneDepth"), depthUnit);
+        glDispatchCompute((w + 15) / 16, (h + 15) / 16, 1);
+    }
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     GLuint commands[4][4];
     for (unsigned i = 0; i < 4; i++) {
@@ -627,27 +654,101 @@ unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius,
     glBindVertexArray(hz.vao);
     glBindBuffer(GL_DRAW_INDIRECT_BUFFER, hz.buf[COMMANDS]);
     glMultiDrawArraysIndirect(GL_TRIANGLES, NULL, 4, 0);
-    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, indirect);
-    glBindVertexArray(vao);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
-    glUseProgram(prev);
-    glColorMaski(0, mask[0], mask[1], mask[2], mask[3]);
-    glDepthMask(depthMask);
-    glDepthFunc(func);
-    if (!depth)
-        glDisable(GL_DEPTH_TEST);
-    if (cull)
-        glEnable(GL_CULL_FACE);
-    if (blend)
-        glEnablei(GL_BLEND, 0);
-    if (scissor)
-        glEnablei(GL_SCISSOR_TEST, 0);
-    for (int i = 0; i < 5; i++) {
-        if (indexed[i] && sizes[i] > 0)
-            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, i, indexed[i], starts[i], sizes[i]);
-        else
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, indexed[i]);
+}
+
+unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius, int farRadius)
+{
+    if (!hz.loaded || !hz.slot || hz.available != 1 || !scene || depthUnit < 0 || depthUnit >= 32)
+        return 0;
+    GLint vp[4], texture = 0, tw = 0, th = 0;
+    glGetIntegerv(GL_VIEWPORT, vp);
+    int w = vp[2], h = vp[3];
+    if (vp[0] || vp[1] || w <= 0 || h <= 0 || w > 8192 || h > 8192)
+        return 0;
+    glGetIntegeri_v(GL_TEXTURE_BINDING_2D, depthUnit, &texture);
+    if (!texture)
+        return 0;
+    glGetTextureLevelParameteriv(texture, 0, GL_TEXTURE_WIDTH, &tw);
+    glGetTextureLevelParameteriv(texture, 0, GL_TEXTURE_HEIGHT, &th);
+    if (tw != w || th != h || !resize(w, h))
+        return 0;
+    if (hz.lastRender == frame)
+        return hz.color;
+    hz.lastRender = frame;
+    poll_stream(0);
+    State state;
+    save_state(&state);
+    if (!hz.moving) {
+        if (hz.lastCapture < 0 || frame - hz.lastCapture >= 30)
+            update_atlas(frame, scene, depthUnit);
+        follow(scene + 132, frame);
     }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+    draw_view(scene, w, h, depthUnit, nearRadius, farRadius);
+    restore_state(&state);
     return hz.color;
+}
+
+// Covers the target, normally the window, with the game's picture, the same view drawn from the Horizons cache alone
+// and a map of the cache. Called after everything else of the frame.
+int hz_compare(unsigned target, int frame, const float *scene, int w, int h, int nearRadius, int farRadius)
+{
+    if (hz.available != 1 || !scene || w <= 0 || h <= 0)
+        return 0;
+    if (!hz.compare) {
+        hz.compare = program("horizons/compare.vert", "horizons/compare.frag");
+        if (!hz.compare) {
+            hz.available = -1;
+            return 0;
+        }
+        glCreateVertexArrays(1, &hz.compareVao);
+        glCreateFramebuffers(1, &hz.shotFbo);
+    }
+    if (hz.shotW != w || hz.shotH != h) {
+        glDeleteTextures(1, &hz.shot);
+        glCreateTextures(GL_TEXTURE_2D, 1, &hz.shot);
+        glTextureStorage2D(hz.shot, 1, GL_RGBA8, w, h);
+        glNamedFramebufferTexture(hz.shotFbo, GL_COLOR_ATTACHMENT0, hz.shot, 0);
+        hz.shotW = w;
+        hz.shotH = h;
+    }
+    GLint viewport[4], textures[2], samplers[2];
+    State state;
+    save_state(&state);
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    for (int i = 0; i < 2; i++) {
+        glGetIntegeri_v(GL_TEXTURE_BINDING_2D, i, &textures[i]);
+        glGetIntegeri_v(GL_SAMPLER_BINDING, i, &samplers[i]);
+    }
+    int known = hz.loaded && hz.width && frame - hz.lastRender <= 1;
+    glDisablei(GL_SCISSOR_TEST, 0);
+    glBlitNamedFramebuffer(target, hz.shotFbo, 0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (known) {
+        glViewport(0, 0, hz.width, hz.height);
+        draw_view(scene, hz.width, hz.height, -1, 0, farRadius);
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
+    glViewport(0, 0, w, h);
+    glDisablei(GL_SCISSOR_TEST, 0);
+    glDisablei(GL_BLEND, 0);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+    glColorMaski(0, 1, 1, 1, 1);
+    glUseProgram(hz.compare);
+    glUniform2i(0, w, h);
+    glUniform4i(1, known, nearRadius, farRadius, hz.moving);
+    glUniform3f(2, scene[132] - hz.x, scene[133], scene[134] - hz.z);
+    glUniform2f(3, scene[136], scene[138]);
+    glBindTextureUnit(0, hz.shot);
+    glBindTextureUnit(1, known ? hz.color : hz.shot);
+    glBindSampler(0, 0);
+    glBindSampler(1, 0);
+    glBindVertexArray(hz.compareVao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    for (int i = 0; i < 2; i++) {
+        glBindTextureUnit(i, textures[i]);
+        glBindSampler(i, samplers[i]);
+    }
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    restore_state(&state);
+    return 1;
 }

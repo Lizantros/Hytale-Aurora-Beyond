@@ -1233,6 +1233,7 @@ static int terrainRecording;
 static uint64_t terrainDraws, terrainVertices;
 #if AU_HAS_HORIZONS
 static int horizonSlot, horizonNear, horizonFar, horizonFrame = -1;
+static int horizonCompare; // Ctrl+F9 view
 static GLuint horizonImage;
 #endif
 static unsigned g_draws; // the game's draw calls since the last FPS line

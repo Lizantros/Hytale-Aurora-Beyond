@@ -219,6 +219,16 @@ static void linux_input(void *window)
     int count = 0;
     const bool *state = linux_sdl_keys(&count);
     bool focus = linux_sdl_focus() == window;
+    bool compare = false;
+#if AU_HAS_HORIZONS
+    static bool compareDown;
+    compare = focus && state && count > 228 && (state[224] || state[228]) && state[66]; // Ctrl+F9
+    if (compare && !compareDown) {
+        horizonCompare = !horizonCompare;
+        if (horizonCompare && !horizonSlot) logf_("horizons: Ctrl+F9 needs the Horizons cache, which is off");
+    }
+    compareDown = compare;
+#endif
     if (g_menuBinding) {
         unsigned char pressed[256] = {0};
         for (int key = 8; state && key < 256; key++) {
@@ -257,7 +267,7 @@ static void linux_input(void *window)
         return;
     }
     for (int k = 0; k < 9; k++) {
-        bool d = focus && state && keys[k] < count && state[keys[k]];
+        bool d = focus && state && keys[k] < count && state[keys[k]] && !(compare && keys[k] == 66);
         bool repeat = d && down[k] && k >= 1 && k <= 4 && t >= next[k];
         bool fire = (d && !down[k]) || repeat;
         if (fire) next[k] = t + (repeat ? 0.06 : 0.35);
@@ -318,6 +328,10 @@ __declspec(dllexport) bool SDL_GL_SwapWindow(void *window)
     linux_input(window);
     linux_menu_sync();
     int sw = 0, sh = 0;
+#if AU_HAS_HORIZONS
+    if (horizonCompare && horizonSlot && g_temporalFrame == g_frame && linux_sdl_size && linux_sdl_size(window, &sw, &sh))
+        hz_compare(0, g_frame, g_temporalScene, sw, sh, horizonNear, horizonFar);
+#endif
     if ((g_menuOpen || g_setPerfOverlay > 0) && linux_sdl_size && linux_sdl_size(window, &sw, &sh) && sw > 0 && sh > 0 && ov_init())
         overlay_frame(sw, sh);
     int generated = framegen_swap();

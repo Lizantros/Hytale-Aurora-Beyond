@@ -203,10 +203,51 @@ int main(int argc, char **argv)
     readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
     assert(sample == lower);
 
+    // The Ctrl+F9 view: the frame on the left, the cache alone on the right although nearer
+    // terrain hides it in the scene, the map below, and the game's state as it was.
+    enum { CW = 640, CH = 360 };
+    static unsigned char view[CH][CW][4];
+    GLuint window, windowTexture, bound = 0;
+    glCreateFramebuffers(1, &window);
+    glCreateTextures(GL_TEXTURE_2D, 1, &windowTexture);
+    glTextureStorage2D(windowTexture, 1, GL_RGBA8, CW, CH);
+    glNamedFramebufferTexture(window, GL_COLOR_ATTACHMENT0, windowTexture, 0);
+    const unsigned blue = 0xffff0000;
+    clear(windowTexture, 0, GL_RGBA, GL_UNSIGNED_BYTE, &blue);
+    glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, (GLint *)&bound);
+    scene[138] = -1;
+    assert(hz_compare(window, 160, scene, CW, CH, 128, 4096));
+    assert(!error());
+    GLint after = 0, port[4];
+    glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, &after);
+    glGetIntegerv(GL_VIEWPORT, port);
+    assert((GLuint)after == bound && port[2] == W && port[3] == H);
+    assert(glIsEnabled(GL_CULL_FACE) && glIsEnabledi(GL_SCISSOR_TEST, 0) && glIsEnabledi(GL_BLEND, 0));
+    readTexture(windowTexture, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof view, view);
+    int game = 0, cache = 0, map = 0;
+    for (int i = 0; i < CH; i++)
+        for (int j = 0; j < CW; j++) {
+            unsigned char *c = view[i][j];
+            int red = c[0] > 60 && !c[1] && !c[2];
+            game += i > CH / 2 && j < CW / 2 && c[2] == 255 && !c[0];
+            cache += i > CH / 2 && j > CW / 2 && red;
+            map += i < CH / 2 && red;
+        }
+    printf("compare view: %d game, %d cache, %d map pixels\n", game, cache, map);
+    assert(game > 40000 && cache > 0 && map > 0);
+    if (getenv("HZ_VIEW")) {
+        FILE *f = fopen(getenv("HZ_VIEW"), "wb");
+        fprintf(f, "P6 %d %d 255\n", CW, CH);
+        for (int i = CH - 1; i >= 0; i--)
+            for (int j = 0; j < CW; j++)
+                fwrite(view[i][j], 1, 3, f);
+        fclose(f);
+    }
+
     hz_select(1);
     load_world(scene + 132);
     settle();
     readBuffer(hz.buf[ATLAS], CELL * 4, 4, &sample);
     assert(!sample && !error());
-    puts("PASS: coverage, indirect rendering, GL state, streaming, persistence, hidden tops, terrain edits and isolated slots");
+    puts("PASS: coverage, indirect rendering, GL state, streaming, persistence, hidden tops, compare view, terrain edits and isolated slots");
 }
