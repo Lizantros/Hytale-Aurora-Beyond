@@ -526,7 +526,7 @@ typedef struct {
     int usesGI;
     int giDenoise, giTemporal, giLegacy;
     int giCompact, giLights;
-    GLint locPTPass, locLocalLightTiles, locScatter, locShafts, locShaftReady;
+    GLint locPTPass, locLocalLightTiles, locScatter, locShafts, locShaftReady, locShaftSize;
     int usesDlss;
     GLint locDlssActive, locDlssRR;
     GLint locMaterials;      // uHookMaterials (terrain): per-tile block materials
@@ -1649,7 +1649,8 @@ static void gi_bind(int temporal, int raw, int divisor, int compact, int lights)
 
 // Half-resolution shafts have a lifetime independent of GI history (including RR).
 static GLuint g_shaftTex;
-static int g_shaftW, g_shaftH;
+// Stack the current and previous half-size images on one image unit.
+static int g_shaftW, g_shaftH, g_shaftFrame = -2;
 
 static void shaft_release(void)
 {
@@ -1657,11 +1658,12 @@ static void shaft_release(void)
     PFN_glDeleteTextures del = (PFN_glDeleteTextures)GetProcAddress(g_real, "glDeleteTextures");
     del(1, &g_shaftTex);
     g_shaftTex = 0;
+    g_shaftFrame = -2;
 }
 
 static int shaft_bind(int w, int h)
 {
-    if (!r_glBindImageTexture || !r_glMemoryBarrier || w <= 0 || h <= 0) return 0;
+    if (!r_glBindImageTexture || !r_glMemoryBarrier || !r_glUniform2i || w <= 0 || h <= 0) return 0;
     if (!g_shaftTex || w != g_shaftW || h != g_shaftH) {
         shaft_release();
         PFN_glGenTextures gen = (PFN_glGenTextures)GetProcAddress(g_real, "glGenTextures");
@@ -1679,7 +1681,7 @@ static int shaft_bind(int w, int h)
             (void *)GetProcAddress(g_real, "glGetTexLevelParameteriv");
         r_glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
         if (unpack) bind(GL_PIXEL_UNPACK_BUFFER, 0);
-        img(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, NULL);
+        img(GL_TEXTURE_2D, 0, GL_RGBA16F, w, 2 * h, 0, GL_RGBA, GL_FLOAT, NULL);
         if (unpack) bind(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack);
         if (level) level(GL_TEXTURE_2D, 0, 0x1000 /* GL_TEXTURE_WIDTH */, &allocated);
         r_glBindTexture(GL_TEXTURE_2D, prev);
@@ -1748,6 +1750,10 @@ static void gi_draw(GLenum mode, GLint first, GLsizei count)
         int w = (viewport[2] + 1) / 2, h = (viewport[3] + 1) / 2;
         if (program->locShafts >= 0 && !viewport[0] && !viewport[1] && shaft_bind(w, h)) {
             profile_use("Half resolution shafts");
+            r_glUniform2i(program->locShaftSize, viewport[2], viewport[3]);
+            // Negative means a valid previous slice during the producer draw.
+            r_glUniform1i(program->locShaftReady, g_shaftFrame == g_frame - 1 ? -1 : 0);
+            g_shaftFrame = g_frame;
             r_glUniform1i(program->locPTPass, 6);
             setViewport(0, 0, w, h);
             r_glDrawArrays(mode, first, count);
@@ -2727,6 +2733,7 @@ static void check_extras(GLuint prog, ProgRec *p)
     p->usesGI = 0;
     p->locPTPass = r_glGetUniformLocation(prog, "uHookPTPass");
     p->locShafts = r_glGetUniformLocation(prog, "auShafts");
+    p->locShaftSize = r_glGetUniformLocation(prog, "uHookShaftSize");
     p->locShaftReady = r_glGetUniformLocation(prog, "uHookShaftReady");
     if (p->locShafts >= 0) r_glUniform1i(p->locShafts, 1);
     p->locScatter = r_glGetUniformLocation(prog, "uHookScatter");
@@ -2740,7 +2747,7 @@ static void check_extras(GLuint prog, ProgRec *p)
         GLint loc = r_glGetUniformLocation(prog, giUni[i].name);
         if (loc >= 0) { r_glUniform1i(loc, giUni[i].unit); p->usesGI = 1; p->hasExtras = 1; }
     }
-    if (g_giProg == prog && p->locShafts < 0) shaft_release();
+    if (!strcmp(p->pname, "DeferredFS") && p->locShafts < 0) shaft_release();
     if (!p->usesGI && g_giProg == prog) { g_giProg = 0; gi_release(); }
     if (!strcmp(p->pname, "DeferredFS"))
         logf_("GI pipeline: voxel=%d denoise=%d temporal=%d fullscreen draws=%d local-light cull=%d",
@@ -3034,6 +3041,7 @@ static void do_reload(void)
 {
     g_temporalHavePrevious = 0;
     g_temporalValid = 0;
+    g_shaftFrame = -2;
     settings_load();
     materials_reset();
     EnterCriticalSection(&g_lock);

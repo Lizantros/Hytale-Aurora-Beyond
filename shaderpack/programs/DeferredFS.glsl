@@ -163,6 +163,12 @@ float getSSAOValue(vec2 texCoords, float depth)
 #if AU_HALF_SHAFTS
 layout(rgba16f) uniform image2D auShafts;
 uniform int uHookShaftReady;
+uniform ivec2 uHookShaftSize;
+
+ivec2 AU_ShaftSlice(int parity)
+{
+    return ivec2(0, parity * ((uHookShaftSize.y + 1) / 2));
+}
 
 // Cycle the representative pixel over four frames. The final TAA/DLSS
 // resolve reprojects the result along with the opaque surface.
@@ -175,6 +181,7 @@ void AU_WriteShaft()
 {
     ivec2 cell = ivec2(gl_FragCoord.xy);
     ivec2 size = textureSize(uDepthTexture, 0);
+    if (any(notEqual(size, uHookShaftSize))) return;
     ivec2 pixel = min(cell * 2 + AU_ShaftPhase(), size - 1);
     float z = texelFetch(uDepthTexture, pixel, 0).r;
     vec4 result = vec4(0.0);
@@ -188,18 +195,34 @@ void AU_WriteShaft()
         float d = length(pos);
         if (IsCameraUnderwater > 0.5) lightColor *= vec3(0.45, 0.75, 1.25);
         result = vec4(GetVolumetricLight(pos / max(d, 0.0001), d, false, GetDither(vec2(pixel))), d);
+        // Only reuse a matching visible surface. Limit the influence of
+        // changing light and moving occluders before the final TAA resolve.
+        if (uHookShaftReady < 0 && uHookHistoryValid != 0) {
+            vec2 prev = AU_PreviousUV(pos, false);
+            if (all(greaterThanEqual(prev, vec2(0.0))) && all(lessThan(prev, vec2(1.0)))) {
+                ivec2 oldCell = min(ivec2(prev * vec2(size)), size - 1) / 2;
+                vec4 old = imageLoad(auShafts, oldCell + AU_ShaftSlice(1 - (uHookFrame & 1)));
+                float expected = length(pos + CameraPosition - uHookPreviousCamera);
+                float tolerance = 0.05 + 0.015 * expected;
+                if (old.a > 0.0 && abs(old.a - expected) < tolerance) {
+                    vec3 limit = result.rgb * 0.3 + 0.001;
+                    result.rgb += clamp(old.rgb - result.rgb, -limit, limit) * 0.5;
+                }
+            }
+        }
     }
-    imageStore(auShafts, cell, result);
+    imageStore(auShafts, cell + AU_ShaftSlice(uHookFrame & 1), result);
 }
 
 vec4 AU_ReadShaft(float distanceToSurface)
 {
+    if (any(notEqual(textureSize(uDepthTexture, 0), uHookShaftSize))) return vec4(0.0);
     vec2 at = (floor(gl_FragCoord.xy) - vec2(AU_ShaftPhase())) * 0.5;
     ivec2 last = (textureSize(uDepthTexture, 0) - 1) / 2;
     vec4 sum = vec4(0.0);
     for (int i = 0; i < 4; ++i) {
         ivec2 o = ivec2(i & 1, i >> 1);
-        vec4 tap = imageLoad(auShafts, clamp(ivec2(floor(at)) + o, ivec2(0), last));
+        vec4 tap = imageLoad(auShafts, clamp(ivec2(floor(at)) + o, ivec2(0), last) + AU_ShaftSlice(uHookFrame & 1));
         vec2 w = 1.0 - abs(fract(at) - vec2(o));
         float delta = abs(tap.a - distanceToSurface);
         float weight = w.x * w.y * (1.0 - smoothstep(0.0, 0.1 + distanceToSurface * 0.04, delta));

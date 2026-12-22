@@ -224,7 +224,8 @@ void main()
     if (blockerFrac < 0.95) {
         int taps = AU_SHADOW_SAMPLES;
 #if AU_FAST_SAMPLING && AU_TAA
-        if (cascade > 0 || max(filterRadius.x, filterRadius.y) <= 1.0)
+        // Mixed blockers mark a potential silhouette. Keep its full disk.
+        if (blockerFrac == 0.0 && (cascade > 0 || max(filterRadius.x, filterRadius.y) <= 1.0))
             taps = min(taps, 16);
 #endif
         for (int i = 0; i < taps; i++) {
