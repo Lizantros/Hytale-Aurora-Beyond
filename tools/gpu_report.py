@@ -15,12 +15,18 @@ def capture(lines):
         if m := re.search(r'PROFILE begin (\d+)', line):
             rows = defaultdict(list)
             expected = int(m[1])
+        elif 'PROFILE aborted' in line:
+            expected = 0
+        elif not expected:
+            continue
         elif m := re.search(r'PROFILE frame GPU ([\d.]+) ms', line):
             rows['Frame'].append(float(m[1]))
         elif m := re.search(r'PROFILE\s+([\d.]+) ms\s+\d+x\s+(.+)', line):
             rows[m[2].strip()].append(float(m[1]))
-        elif 'PROFILE complete' in line and expected and len(rows['Frame']) == expected:
-            complete = rows
+        elif 'PROFILE complete' in line:
+            if len(rows['Frame']) == expected:
+                complete = rows
+            expected = 0
     if not complete:
         raise ValueError('No complete capture')
     return complete
