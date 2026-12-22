@@ -1,7 +1,14 @@
 #if AU_HORIZONS && DEFERRED && !ALPHA_BLEND && !USE_SCENE_DATA_OVERRIDE && !ANIMATED
     // Use block IDs, not wind-displaced vertices. Atomics choose the highest
     // observed top per 4x4 column independently of the chunk submission order.
-    if (uHookCapture != 0 && normal.y > 0.85) {
+#if ALPHA_TEST
+    // Leaves are tilted quads with attached wind. Grass and flowers use the fractal wind and are
+    // left out, so that the ground below them gives the color.
+    bool auTop = !fractalWind && (normal.y > 0.85 || effectParam > 0);
+#else
+    bool auTop = normal.y > 0.85;
+#endif
+    if (uHookCapture != 0 && auTop) {
         ivec3 block = ivec3(floor(uModelMatrix[3].xyz + CameraPosition + 0.5))
             + ivec3(vertDoubleSidedAndBlockId & 31, (vertDoubleSidedAndBlockId >> 5) & 31,
                     (vertDoubleSidedAndBlockId >> 10) & 31);

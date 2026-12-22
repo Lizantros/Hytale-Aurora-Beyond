@@ -1749,8 +1749,12 @@ static int horizon_native(const float *scene)
     static int last;
     float end = scene[205];
     int radius = end >= 32 && end <= 2048 ? (int)end : horizonNear;
-    if (radius != last) logf_("horizons: native view distance %d blocks%s", radius, radius == (int)end ? "" : " (setting)");
-    return last = radius;
+    // The fog also breathes with the weather and the zone: log real changes only.
+    if (abs(radius - last) >= 32) {
+        logf_("horizons: native terrain ends at %d blocks%s", radius, radius == (int)end ? "" : " (setting)");
+        last = radius;
+    }
+    return radius;
 }
 
 static void horizon_mask(const ProgRec *p)
