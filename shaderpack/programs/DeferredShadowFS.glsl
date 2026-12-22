@@ -62,10 +62,18 @@ float ContactShadow(vec3 pos, vec3 normalWS, vec3 planeN, vec3 toSun, float dith
     float maxDist = AU_CONTACT_SHADOW_LENGTH * (1.0 + lView * 0.03) + max(lView - 48.0, 0.0) * 0.06;
     const int steps = AU_CONTACT_SHADOW_STEPS;
     vec3 start = pos + normalWS * (0.02 + lView * 0.0015) + toSun * 0.02;
+#if AU_FAST_SAMPLING
+    vec4 clipStart = ViewProjectionMatrix * vec4(start, 1.0);
+    vec4 clipDir = ViewProjectionMatrix * vec4(toSun, 0.0);
+#endif
     for (int i = 0; i < steps; i++) {
         float t = maxDist * pow((float(i) + dither) / float(steps), 1.4);
         vec3 p = start + toSun * t;
+#if AU_FAST_SAMPLING
+        vec4 clip = clipStart + t * clipDir;
+#else
         vec4 clip = ViewProjectionMatrix * vec4(p, 1.0);
+#endif
         vec3 ndc = clip.xyz / clip.w;
         vec2 uv = ndc.xy * 0.5 + 0.5;
         if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;

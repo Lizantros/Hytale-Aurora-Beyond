@@ -66,9 +66,14 @@ vec3 AU_GIHitLight(vec2 uv);
 // moving): the rays are stratified over the hemisphere (cosine rings x golden-angle spiral,
 // rotated per pixel and frame) instead of a correlated random sequence, occlusion fades with the
 // hit distance instead of switching per ray, and the radiance comes from a blurred mip, clamped.
-vec3 AU_GetSSGI(sampler2D depthTex, vec3 playerPos, vec3 normal, vec3 geometricNormal, float dither, out float occlusion)
+vec3 AU_GetSSGI(sampler2D depthTex, vec3 playerPos, vec3 normal, vec3 geometricNormal, float footprint, out float occlusion)
 {
-    const int rays = AU_RTX_GI_RAYS;
+    int rays = AU_RTX_GI_RAYS;
+#if AU_FAST_SAMPLING && AU_GI_DENOISE && AU_GI_TEMPORAL_FILTER && AU_TAA
+    // Retain the full budget at discontinuities and on newly reset frames.
+    if (uHookHistoryValid != 0 && footprint < 0.1 + length(playerPos) * 0.003)
+        rays = min(rays, length(playerPos) > 48.0 ? 4 : 8);
+#endif
     const int steps = 8;
     float radius = AU_RTX_GI_RADIUS * (1.0 + length(playerPos) * 0.02);
 #if AU_SSGI_SELF_HIT_FIX
@@ -83,6 +88,10 @@ vec3 AU_GetSSGI(sampler2D depthTex, vec3 playerPos, vec3 normal, vec3 geometricN
     float rot = pn.y;
     vec3 gi = vec3(0.0);
     float occluded = 0.0;
+#if AU_FAST_SAMPLING
+    vec4 clipOrigin = ViewProjectionMatrix * vec4(origin, 1.0);
+    float viewOrigin = AU_LinOf(origin);
+#endif
     for (int r = 0; r < rays; r++) {
         float u1 = (float(r) + jitter) / float(rays);
         float u2 = fract(float(r) * 0.618034 + rot);
@@ -91,13 +100,23 @@ vec3 AU_GetSSGI(sampler2D depthTex, vec3 playerPos, vec3 normal, vec3 geometricN
         float belowSurface = min(dot(dir, planeNormal) - 0.01, 0.0);
         dir = normalize(dir - planeNormal * belowSurface);
 #endif
+#if AU_FAST_SAMPLING
+        vec4 clipDir = ViewProjectionMatrix * vec4(dir, 0.0);
+        float viewDir = -(ViewMatrix * vec4(dir, 0.0)).z;
+#endif
         for (int s = 1; s <= steps; s++) {
             float t = radius * pow(float(s) / float(steps), 1.6);
             vec3 p = origin + dir * t;
+#if AU_FAST_SAMPLING
+            vec4 clip = clipOrigin + clipDir * t;
+            vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+            float lin2 = viewOrigin + viewDir * t;
+#else
             vec2 uv = AU_ProjectToScreen(p);
+            float lin2 = AU_LinOf(p);
+#endif
             if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
             float lin1 = AU_SceneLinAt(depthTex, uv);
-            float lin2 = AU_LinOf(p);
             if (lin1 > 0.0 && lin2 > lin1) {
 #if AU_SSGI_SELF_HIT_FIX
                 vec3 scenePosition = p * (lin1 / max(lin2, 0.0001));

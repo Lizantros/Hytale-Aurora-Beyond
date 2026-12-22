@@ -159,6 +159,56 @@ float getSSAOValue(vec2 texCoords, float depth)
 #endif
 }
 
+#define AU_HALF_SHAFTS (AU_FAST_SAMPLING && AU_LIGHTSHAFTS && AU_TAA && (AU_GI_DENOISE || AU_VOXEL_WORLD))
+#if AU_HALF_SHAFTS
+layout(rgba16f) uniform image2D auShafts;
+uniform int uHookShaftReady;
+
+// Cycle the representative pixel over four frames. The final TAA/DLSS
+// resolve reprojects the result along with the opaque surface.
+ivec2 AU_ShaftPhase()
+{
+    return ivec2(uHookFrame & 1, (uHookFrame >> 1) & 1);
+}
+
+void AU_WriteShaft()
+{
+    ivec2 cell = ivec2(gl_FragCoord.xy);
+    ivec2 size = textureSize(uDepthTexture, 0);
+    ivec2 pixel = min(cell * 2 + AU_ShaftPhase(), size - 1);
+    float z = texelFetch(uDepthTexture, pixel, 0).r;
+    vec4 result = vec4(0.0);
+    if (z < 1.0) {
+        vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+#if USE_LINEAR_Z
+        vec3 pos = mat3(InvViewMatrix) * AU_ViewPosition(uv, z * FarClip);
+#else
+        vec3 pos = PositionFromDepth(z, uv, InvViewProjectionMatrix);
+#endif
+        float d = length(pos);
+        if (IsCameraUnderwater > 0.5) lightColor *= vec3(0.45, 0.75, 1.25);
+        result = vec4(GetVolumetricLight(pos / max(d, 0.0001), d, false, GetDither(vec2(pixel))), d);
+    }
+    imageStore(auShafts, cell, result);
+}
+
+vec4 AU_ReadShaft(float distanceToSurface)
+{
+    vec2 at = (floor(gl_FragCoord.xy) - vec2(AU_ShaftPhase())) * 0.5;
+    ivec2 last = (textureSize(uDepthTexture, 0) - 1) / 2;
+    vec4 sum = vec4(0.0);
+    for (int i = 0; i < 4; ++i) {
+        ivec2 o = ivec2(i & 1, i >> 1);
+        vec4 tap = imageLoad(auShafts, clamp(ivec2(floor(at)) + o, ivec2(0), last));
+        vec2 w = 1.0 - abs(fract(at) - vec2(o));
+        float delta = abs(tap.a - distanceToSurface);
+        float weight = w.x * w.y * (1.0 - smoothstep(0.0, 0.1 + distanceToSurface * 0.04, delta));
+        if (tap.a > 0.0) sum += vec4(tap.rgb, 1.0) * weight;
+    }
+    return sum;
+}
+#endif
+
 void main()
 {
 #if AU_LOCAL_LIGHTS
@@ -168,6 +218,12 @@ void main()
     }
 #endif
     AU_InitCommon();
+#if AU_HALF_SHAFTS
+    if (uHookPTPass == 6) {
+        AU_WriteShaft();
+        discard;
+    }
+#endif
 #if AU_SKY_LIGHTING == 1
     for (int face = 0; face < 6; face++) auSkyCube[face] = auSkyLightCube[face];
     auSkyCubeValid = true;
@@ -360,12 +416,15 @@ void main()
     auSSSUseGI = true;
     vec3 ptLight = vec3(0.0);
     float skyVis = 1.0;
+#if !AU_VOXELS
+    float giFootprint = length(fwidth(playerPos));
+#endif
     if (!hasBloom) {
         {
 #if AU_VOXELS
             gi = AU_GetVoxelGI(uDepthTexture, playerPos, normal, skyLight, giVisibility, skyVis);
 #else
-            gi = AU_GetSSGI(uDepthTexture, playerPos, normal, historyNormal, dither, giVisibility);
+            gi = AU_GetSSGI(uDepthTexture, playerPos, normal, historyNormal, giFootprint, giVisibility);
 #endif
         }
     }
@@ -564,7 +623,13 @@ void main()
 
     // Volumetric light shafts in front of this surface.
     float lViewPos = length(playerPos);
-    color = AU_AddVL(color, GetVolumetricLight(playerPos / max(lViewPos, 0.0001), lViewPos, false, dither));
+    vec4 shafts = vec4(0.0);
+#if AU_HALF_SHAFTS
+    if (uHookShaftReady != 0) shafts = AU_ReadShaft(lViewPos);
+#endif
+    vec3 vl = shafts.a > 0.1 ? shafts.rgb / shafts.a
+        : GetVolumetricLight(playerPos / max(lViewPos, 0.0001), lViewPos, false, dither);
+    color = AU_AddVL(color, vl);
 
 #if AU_DEBUG_CLASS == 11
     color = gbuffer0.rgb;
