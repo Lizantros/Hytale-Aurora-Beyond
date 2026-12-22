@@ -1168,6 +1168,8 @@ static int is_share_src(ProgRec *p)
 }
 
 static void temporal_prepare(ProgRec *program);
+static GLuint g_temporalUniformProgram; // program whose temporal uniforms are set for this use
+static int g_temporalUniformPost;
 
 // Shares are captured at draw time: by the next glUseProgram the game has often re-bound the
 // unit for the following pass (the shadow map's unit holds the scene depth by then).
@@ -3010,9 +3012,9 @@ static void profile_frame_marker(void)
             lastCpu = total;
         }
 #endif
-        logf_("fps %.1f (%.2f ms), render thread CPU %.2f ms, %u draws", g_fpsFrames / secs,
-              secs * 1000.0 / g_fpsFrames, cpu, g_draws / g_fpsFrames);
-        g_draws = 0;
+        logf_("fps %.1f (%.2f ms), render thread CPU %.2f ms, %u draws, %u scene readbacks", g_fpsFrames / secs,
+              secs * 1000.0 / g_fpsFrames, cpu, g_draws / g_fpsFrames, g_sceneReadbacks);
+        g_draws = g_sceneReadbacks = 0;
         g_fpsFrames = 0;
         g_fpsT0 = now;
     }
@@ -3245,6 +3247,7 @@ static void APIENTRY hook_glUseProgram(GLuint prog)
     }
     EnterCriticalSection(&g_lock);
     g_curProg = prog;
+    g_temporalUniformProgram = 0;
     g_matProgRec = NULL;
     r_glUseProgram(prog);
     ProgRec *p = prog ? prog_rec(prog, 0) : NULL;

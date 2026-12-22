@@ -6,8 +6,12 @@ typedef struct {
     float scene[152];
 } TemporalBuffer;
 
+// Copies of the game's scene uniform buffers, kept up to date from its own writes. Reading one
+// back from GL instead waits for the GPU to finish everything before it. Only buffers that
+// temporal_prepare found at the scene block get a record, or the many other uniform buffers of
+// a frame would push it out.
 static TemporalBuffer g_temporalBuffers[8];
-static unsigned g_temporalBufferCursor;
+static unsigned g_temporalBufferCursor, g_sceneReadbacks;
 static int g_temporalHavePrevious;
 static float g_previousSceneJitter[2];
 static ULONGLONG g_temporalTick;
@@ -53,19 +57,33 @@ static int temporal_inverse(float *output, const float *input)
     return 1;
 }
 
+static TemporalBuffer *temporal_record(GLuint buffer)
+{
+    for (int index = 0; index < 8; index++)
+        if (buffer && g_temporalBuffers[index].buffer == buffer) return &g_temporalBuffers[index];
+    return NULL;
+}
+
+static TemporalBuffer *temporal_bound_record(void)
+{
+    GLint buffer = 0;
+    if (g_temporalBufferCursor) r_glGetIntegerv(0x8a28, &buffer);
+    return temporal_record((GLuint)buffer);
+}
+
+static void temporal_store(TemporalBuffer *record, ptrdiff_t offset, ptrdiff_t size, const void *data)
+{
+    ptrdiff_t end = offset + size, whole = (ptrdiff_t)sizeof(record->scene);
+    if (!record || !data || offset < 0 || offset >= whole || size <= 0) return;
+    if (end > whole) end = whole;
+    memcpy((char *)record->scene + offset, data, (size_t)(end - offset));
+    record->frame = g_frame;
+}
+
 static void temporal_cache(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void *data)
 {
-    if (target != 0x8a11 || offset != 0 || size < (ptrdiff_t)sizeof(g_temporalScene) || !data) return;
-    GLint buffer = 0;
-    r_glGetIntegerv(0x8a28, &buffer);
-    if (buffer <= 0) return;
-    TemporalBuffer *record = NULL;
-    for (int index = 0; index < 8; index++)
-        if (g_temporalBuffers[index].buffer == (GLuint)buffer) record = &g_temporalBuffers[index];
-    if (!record) record = &g_temporalBuffers[g_temporalBufferCursor++ % 8];
-    record->buffer = (GLuint)buffer;
-    record->frame = g_frame;
-    memcpy(record->scene, data, sizeof(record->scene));
+    if (target != 0x8a11 || !data || offset >= (ptrdiff_t)sizeof(g_temporalScene)) return;
+    temporal_store(temporal_bound_record(), offset, size, data);
 }
 
 static void APIENTRY hook_glBufferData(GLenum target, ptrdiff_t size, const void *data, GLenum usage)
@@ -77,17 +95,13 @@ static void APIENTRY hook_glBufferData(GLenum target, ptrdiff_t size, const void
 static void *APIENTRY hook_glMapBufferRange(GLenum target, ptrdiff_t offset, ptrdiff_t size, GLuint flags)
 {
     void *mapped = r_glMapBufferRange(target, offset, size, flags);
-    if (mapped && target == 0x8a11 && (flags & 2u) && offset == 0 && size >= (ptrdiff_t)sizeof(g_temporalScene)) {
-        GLint buffer = 0;
-        r_glGetIntegerv(0x8a28, &buffer);
-        TemporalBuffer *record = NULL;
-        for (int index = 0; index < 8; index++)
-            if (g_temporalBuffers[index].buffer == (GLuint)buffer) record = &g_temporalBuffers[index];
-        if (!record) record = &g_temporalBuffers[g_temporalBufferCursor++ % 8];
-        record->buffer = (GLuint)buffer;
-        record->mapped = mapped;
-        record->mappedOffset = offset;
-        record->mappedSize = size;
+    if (mapped && target == 0x8a11 && (flags & 2u) && offset < (ptrdiff_t)sizeof(g_temporalScene)) {
+        TemporalBuffer *record = temporal_bound_record();
+        if (record) {
+            record->mapped = mapped;
+            record->mappedOffset = offset;
+            record->mappedSize = size;
+        }
     }
     return mapped;
 }
@@ -95,14 +109,10 @@ static void *APIENTRY hook_glMapBufferRange(GLenum target, ptrdiff_t offset, ptr
 static GLboolean APIENTRY hook_glUnmapBuffer(GLenum target)
 {
     if (target == 0x8a11) {
-        GLint buffer = 0;
-        r_glGetIntegerv(0x8a28, &buffer);
-        for (int index = 0; index < 8; index++) {
-            TemporalBuffer *record = &g_temporalBuffers[index];
-            if (record->buffer == (GLuint)buffer && record->mapped) {
-                temporal_cache(target, record->mappedOffset, record->mappedSize, record->mapped);
-                record->mapped = NULL;
-            }
+        TemporalBuffer *record = temporal_bound_record();
+        if (record && record->mapped) {
+            temporal_store(record, record->mappedOffset, record->mappedSize, record->mapped);
+            record->mapped = NULL;
         }
     }
     return r_glUnmapBuffer(target);
@@ -160,17 +170,24 @@ static void temporal_prepare(ProgRec *program)
         getIndexed(0x8a28, (GLuint)binding, &buffer);
         if (buffer <= 0) return;
         float scene[152];
-        int cached = 0;
-        for (int index = 0; index < 8; index++)
-            if (g_temporalBuffers[index].buffer == (GLuint)buffer && g_temporalBuffers[index].frame == g_frame) {
-                memcpy(scene, g_temporalBuffers[index].scene, sizeof(scene)); cached = 1; break;
-            }
-        if (!cached) {
+        TemporalBuffer *record = temporal_record((GLuint)buffer);
+        // The game may fill the buffer just before the frame it is for.
+        int cached = record && g_frame - record->frame <= 1;
+        if (cached) memcpy(scene, record->scene, sizeof(scene));
+        else {
             GLint previousBuffer;
             r_glGetIntegerv(0x8a28, &previousBuffer);
             bind(0x8a11, (GLuint)buffer);
             getBytes(0x8a11, 0, sizeof(scene), scene);
             bind(0x8a11, (GLuint)previousBuffer);
+            g_sceneReadbacks++;
+            if (!record) {
+                record = &g_temporalBuffers[g_temporalBufferCursor++ % 8];
+                memset(record, 0, sizeof(*record));
+                record->buffer = (GLuint)buffer;
+            }
+            memcpy(record->scene, scene, sizeof(scene));
+            record->frame = g_frame - 2; // only a write seen here makes the copy trustworthy
         }
         if (!isfinite(scene[48]) || fabsf(scene[48]) < 0.001f || scene[144] <= 0.0f) return;
         float effectiveProjection[16] = {0};
@@ -212,6 +229,11 @@ static void temporal_prepare(ProgRec *program)
         g_temporalTick = tick;
         if (g_temporalLogCount++ < 3) logf_("AA scene: %s cached=%d size=%.0fx%.0f jitter=(%.7f, %.7f) history=%d", program->pname,
                                           cached, scene[140], scene[141], g_sceneJitter[0], g_sceneJitter[1], g_temporalValid);
+        g_temporalUniformProgram = 0;
     }
+    // Nothing here changes between two draws of the same pass.
+    if (g_temporalUniformProgram == g_curProg && g_temporalUniformPost == g_postPresent) return;
+    g_temporalUniformProgram = g_curProg;
+    g_temporalUniformPost = g_postPresent;
     temporal_uniforms(program);
 }
