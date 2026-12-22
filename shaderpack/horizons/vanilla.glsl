@@ -11,6 +11,7 @@ bool auHorizonCovers()
 }
 #endif
 #ifdef AU_HORIZON_FOG
+#if USE_FOG // without it, as for the blocks shown in menus, the game has no FogParams
 // The game's fog hides the end of its terrain. Move it to where the known terrain ends.
 vec4 auFogParams(vec3 ray)
 {
@@ -20,6 +21,7 @@ vec4 auFogParams(vec3 ray)
     float scale = max(end / max(FogParams.y, 1.0), 1.0);
     return vec4(FogParams.xyz * scale, FogParams.w);
 }
+#endif
 #endif
 #ifdef AU_HORIZON_SURFACE
 // See horizons/voxel.frag for the format, and the game's MapChunkVS.glsl for the light.

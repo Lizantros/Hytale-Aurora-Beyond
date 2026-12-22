@@ -58,7 +58,7 @@ int main(int c, char **v)
                       EFFECT_WATERENVIRONMENTTRANSITION=6, EFFECT_SLIME=7, EFFECT_LAVA=8, SHADING_FLAT=1,
                       SHADING_FULLBRIGHT=2, SHADING_REFLECTIVE=3, MAX_NODES_COUNT=256)
         names = {'DeferredFS': ('USE_SKY_AMBIENT', 'USE_MOOD_FOG', 'USE_LINEAR_Z', 'USE_SSAO', 'USE_CLOUDS_SHADOWS'),
-                 'MapChunkVS': ('ALPHA_BLEND', 'USE_MOOD_FOG', 'NEAR'),
+                 'MapChunkVS': ('ALPHA_BLEND', 'USE_MOOD_FOG', 'NEAR', 'USE_FOG', 'USE_SCENE_DATA_OVERRIDE'),
                  'BasicFS': ('WRITE_ALPHA', 'USE_DISCARD')}.get(name, ('USE_MOOD_FOG',))
         for values in itertools.product((0, 1), repeat=len(names)):
             flags = {**common, **dict(zip(names, values))}
@@ -69,7 +69,7 @@ int main(int c, char **v)
 
     def test_every_variant_compiles(self):
         for name in STAGES:
-            compiled = 0
+            compiled = previews = 0
             for flags, text in self.variants(name):
                 if self.compile(name, text).returncode:
                     continue  # not a combination of the game's
@@ -78,7 +78,10 @@ int main(int c, char **v)
                 result = self.compile(name, patched.stdout)
                 self.assertEqual(result.returncode, 0, (name, flags, result.stdout))
                 compiled += 1
+                previews += flags.get('USE_SCENE_DATA_OVERRIDE', 0)
             self.assertGreater(compiled, 0, name)
+            if name == 'MapChunkVS':
+                self.assertGreater(previews, 0)  # the blocks shown in menus
 
     def test_untouched_without_horizons(self):
         text = original('DeferredFS.glsl')
