@@ -79,5 +79,20 @@ class HorizonPlace(unittest.TestCase):
         self.assertNotEqual(server[3], other[3])
 
 
+    def test_every_way_to_a_server(self):
+        stage = lambda a, b: [APP + f'Program|Changing from Stage {a} to {b} ']
+        leave, enter = stage('InGame', 'MainMenu'), stage('MainMenu', 'GameLoading')
+        inside = stage('GameLoading', 'InGame')
+        start = (solo('A'), enter, put('default'), JOIN, inside)
+        names = {self.place(*start, leave, [APP + line], enter, JOIN, inside)[3] for line in (
+            'AppGameLoading|Connecting to server a.example:1 ', 'AppMainMenu|Connecting to server a.example:1 ',
+            'AppMainMenu|Connecting to multiplayer server "My server" at a.example:1... ')}
+        self.assertEqual(len(names), 1, names)
+        self.assertIn('server-a_example_1-', names.pop())
+        # A way into a world that the log does not explain is not taken for the world before.
+        self.assertEqual(self.place(*start, leave, enter, JOIN, inside)[0], 0)
+        self.assertEqual(self.place(*start, stage('InGame', 'GameLoading'), JOIN, inside)[0], 0)
+
+
 if __name__ == '__main__':
     unittest.main()

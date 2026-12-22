@@ -17,7 +17,7 @@ static struct {
     char owner[64];  // of the single player server, as "(uuid)"
     char place[256]; // save folder, or address of the server
     char world[256]; // solo: the world the player was last put in
-    int solo;
+    int solo, connecting;
     HpPlace now;
 } hp = {.file = -1};
 
@@ -89,8 +89,9 @@ static void world_id(char *out, size_t size)
 
 static void arrive(void)
 {
+    hp.connecting = 0;
     if (!hp.place[0])
-        return;
+        return; // nowhere known: better no distant terrain than that of another world
     char id[64] = "", key[700], world[256];
     snprintf(world, sizeof world, "%s", hp.solo ? hp.world : "");
     hp.now.vague = !hp.solo || !world[0];
@@ -143,19 +144,32 @@ static void read_line(char *line)
             *end = 0;
             snprintf(hp.world, sizeof hp.world, "%s", world + 7);
         }
-    } else if (!strcmp(from, "AppStartup") && starts(text, "Connecting to singleplayer world \"")) {
+    } else if (starts(text, "Connecting to singleplayer world \"")) {
         copy_until(hp.place, sizeof hp.place, strchr(text, '"') + 1, "/\"");
-        hp.solo = 1;
+        hp.solo = hp.connecting = 1;
         hp.world[0] = hp.now.ready = 0;
-    } else if (!strcmp(from, "AppGameLoading") && starts(text, "Connecting to server ")) {
-        copy_until(hp.place, sizeof hp.place, text + 21, " \r");
+    } else if (starts(text, "Connecting to server ") || starts(text, "Connecting to multiplayer server ") ||
+               starts(text, "Connecting to the assigned match at ")) {
+        // Written from several places of the game. The address comes last.
+        char *end = text + strlen(text);
+        while (end > text && (end[-1] == ' ' || end[-1] == '\r' || end[-1] == '.'))
+            *--end = 0;
+        char *address = strrchr(text, ' ');
+        snprintf(hp.place, sizeof hp.place, "%s", address ? address + 1 : "");
         hp.solo = 0;
+        hp.connecting = 1;
         hp.now.ready = 0;
     } else if (!strcmp(from, "PacketHandler") && starts(text, "Received JoinWorldPacket"))
         hp.now.ready = 0;
-    else if (!strcmp(from, "Program") && starts(text, "Changing from Stage InGame"))
-        hp.now.ready = 0;
-    else if (!strcmp(from, "AppGameLoading") && starts(text, "GameInstance.OnWorldJoined"))
+    else if (!strcmp(from, "Program") && starts(text, "Changing from Stage ")) {
+        // On the way to another world without a word about which one: the old one is over.
+        if (!strstr(text, " to InGame")) {
+            hp.now.ready = 0;
+            if (!hp.connecting || !strstr(text, " to GameLoading"))
+                hp.place[0] = hp.connecting = 0;
+        }
+    }
+    if (!strcmp(from, "AppGameLoading") && starts(text, "GameInstance.OnWorldJoined"))
         arrive();
 }
 
