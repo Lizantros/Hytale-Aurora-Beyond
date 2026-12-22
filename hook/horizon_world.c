@@ -370,7 +370,7 @@ static float block_distance(int level, int x, int z)
     float side = (float)(REGION * HV_SIDE << level);
     float dx = fmaxf(fmaxf((float)x * side - hw.x, hw.x - (float)(x + 1) * side), 0);
     float dz = fmaxf(fmaxf((float)z * side - hw.z, hw.z - (float)(z + 1) * side), 0);
-    return hypotf(dx, dz);
+    return sqrtf(dx * dx + dz * dz);
 }
 
 // Reads the nearest missing block, coarse levels first. Returns whether there was one.
