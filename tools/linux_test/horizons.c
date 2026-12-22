@@ -82,7 +82,7 @@ int main(int argc, char **argv)
     const unsigned white = 0xffffffff;
     clear(atlas, 5, GL_RGBA, GL_UNSIGNED_BYTE, &white);
     bind(0, atlas);
-    glUniform1i(glGetUniformLocation(capture, "auTerrainCapture"), 0);
+    glUniform1i(glGetUniformLocation(capture, "auTerrainCapture"), HZ_IMAGE_UNIT);
     hz_capture(capture, glGetUniformLocation(capture, "uHookCapture"),
                glGetUniformLocation(capture, "uHookCacheOrigin"), 1, scene);
     glBindVertexArray(hz.vao);

@@ -240,6 +240,7 @@ static NVSDK_NGX_Result fg_ngx_get_i(NVSDK_NGX_Parameter *p, const char *n, int 
 #define FG_MAX_GENERATED 5   // up to 6x (5 generated + 1 real)
 #define FG_SETS 2
 #define FG_MAX_SWAP_IMAGES 8
+#define FG_FENCE_TIMEOUT 2000000000ULL   // a failed submission must not hang the display thread
 
 enum {
     FG_IMG_COLOR,
@@ -760,12 +761,13 @@ static void fg_reflex_sleep(uint64_t presentId)
 
 static int fg_present_one(VkImage srcImage, VkSemaphore waitEvalSem, uint64_t reflexId, int isReal)
 {
+    // The previous copy must finish first: until then the acquire semaphore still has a pending wait.
+    if (afg_vkWaitForFences(fg_device, 1, &fg_dispFence, VK_TRUE, FG_FENCE_TIMEOUT) != VK_SUCCESS) { fg_dispSwapLost = 1; return 0; }
     uint32_t imgIdx = 0;
     VkResult acq = afg_vkAcquireNextImageKHR(fg_device, fg_swapchain, 500000000ULL, fg_acquireSem, VK_NULL_HANDLE, &imgIdx);
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) { fg_dispSwapLost = 1; return 0; }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) { fg_dispSwapLost = 1; return 0; }
 
-    afg_vkWaitForFences(fg_device, 1, &fg_dispFence, VK_TRUE, UINT64_MAX);
     afg_vkResetFences(fg_device, 1, &fg_dispFence);
     afg_vkResetCommandBuffer(fg_dispCmd, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -790,7 +792,7 @@ static int fg_present_one(VkImage srcImage, VkSemaphore waitEvalSem, uint64_t re
     si.commandBufferCount = 1; si.pCommandBuffers = &fg_dispCmd;
     si.signalSemaphoreCount = 1; si.pSignalSemaphores = &fg_presentSems[imgIdx];
 
-    if (fg_sharedQueue) pthread_mutex_lock(&fg_queueMu);
+    pthread_mutex_lock(&fg_queueMu);   // also excludes vkDeviceWaitIdle on the render thread
     VkResult sr = afg_vkQueueSubmit(fg_presentQueue, 1, &si, fg_dispFence);
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &fg_presentSems[imgIdx];
@@ -798,7 +800,7 @@ static int fg_present_one(VkImage srcImage, VkSemaphore waitEvalSem, uint64_t re
     fg_reflex_marker(reflexId, isReal ? VK_LATENCY_MARKER_PRESENT_START_NV : VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV);
     VkResult pr = (sr == VK_SUCCESS) ? afg_vkQueuePresentKHR(fg_presentQueue, &pi) : sr;
     fg_reflex_marker(reflexId, isReal ? VK_LATENCY_MARKER_PRESENT_END_NV : VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV);
-    if (fg_sharedQueue) pthread_mutex_unlock(&fg_queueMu);
+    pthread_mutex_unlock(&fg_queueMu);
 
     if (pr == VK_ERROR_OUT_OF_DATE_KHR) { fg_dispSwapLost = 1; return 0; }
     if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) { fg_dispSwapLost = 1; return 0; }
@@ -853,7 +855,7 @@ static void *fg_display_main(void *unused)
         }
 
         // Wait for the display command buffer before releasing the set back to the render thread.
-        afg_vkWaitForFences(fg_device, 1, &fg_dispFence, VK_TRUE, UINT64_MAX);
+        afg_vkWaitForFences(fg_device, 1, &fg_dispFence, VK_TRUE, FG_FENCE_TIMEOUT);
         pthread_mutex_lock(&fg_dispMu);
         set->busy = 0;
         pthread_cond_broadcast(&fg_dispCv);
@@ -894,15 +896,29 @@ static GLuint fg_create_raw_gl_tex(int w, int h, GLenum internalFmt, GLenum fmt,
     return tex;
 }
 
+static void fg_renew_semaphore(VkSemaphore *semaphore)
+{
+    if (!*semaphore) return;
+    VkSemaphore fresh = VK_NULL_HANDLE;
+    VkSemaphoreCreateInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    if (afg_vkCreateSemaphore(fg_device, &info, NULL, &fresh) != VK_SUCCESS) return;
+    afg_vkDestroySemaphore(fg_device, *semaphore, NULL);
+    *semaphore = fresh;
+}
+
 static void fg_release_sized(void)
 {
     fg_stop_display_thread();
     if (fg_device) {
+        afg_wait();   // consume the pending Vulkan signal, or the next session signals it twice
         if (afg_glFinish) afg_glFinish();
-        if (fg_sharedQueue) pthread_mutex_lock(&fg_queueMu);
+        pthread_mutex_lock(&fg_queueMu);
         afg_vkDeviceWaitIdle(fg_device);
-        if (fg_sharedQueue) pthread_mutex_unlock(&fg_queueMu);
+        pthread_mutex_unlock(&fg_queueMu);
         if (fg_feature) { fg_ngxReleaseFeature(fg_feature); fg_feature = NULL; }
+        // A lost swapchain can leave these signalled with nobody left to wait on them.
+        fg_renew_semaphore(&fg_acquireSem);
+        for (int s = 0; s < FG_SETS; s++) fg_renew_semaphore(&fg_sets[s].readySem);
         for (int i = 0; i < 3; i++) {
             if (fg_rawTex[i]) { afg_glDeleteTextures(1, &fg_rawTex[i]); fg_rawTex[i] = 0; }
         }
@@ -1559,11 +1575,19 @@ int afg_present(unsigned frameIndex, const float *scene, const float *previous, 
     if (wantCount > fg_maxGenerated) wantCount = fg_maxGenerated;
 
     uint64_t reflexId = ++fg_reflexId;
-    fg_reflex_sleep(reflexId);
     fg_reflex_marker(reflexId, VK_LATENCY_MARKER_SIMULATION_START_NV);
     fg_reflex_marker(reflexId, VK_LATENCY_MARKER_SIMULATION_END_NV);
 
+    // Acquire next output set (wait only if this set is still being displayed).
+    int setIdx = (int)(fg_sequence & 1);
+    FgSet *set = &fg_sets[setIdx];
+    pthread_mutex_lock(&fg_dispMu);
+    while (set->busy && !fg_dispStop) pthread_cond_wait(&fg_dispCv, &fg_dispMu);
+    pthread_mutex_unlock(&fg_dispMu);
+    if (fg_dispStop || fg_dispSwapLost) return 0;
+
     // Capture final backbuffer (with HUD + Aurora menu) and signal GL -> Vulkan.
+    // Nothing may return between this signal and the submission that waits on it.
     afg_wait();
     fg_capture_window(&fg_images[FG_IMG_BACKBUFFER]);
     GLuint textures[4] = {
@@ -1573,14 +1597,6 @@ int afg_present(unsigned frameIndex, const float *scene, const float *previous, 
     const GLenum layouts[4] = {GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT};
     afg_glSignalSemaphoreEXT(fg_glReadyName, 0, NULL, 4, textures, layouts);
     afg_glFlush();
-
-    // Acquire next output set (wait only if this set is still being displayed).
-    int setIdx = (int)(fg_sequence & 1);
-    FgSet *set = &fg_sets[setIdx];
-    pthread_mutex_lock(&fg_dispMu);
-    while (set->busy && !fg_dispStop) pthread_cond_wait(&fg_dispCv, &fg_dispMu);
-    pthread_mutex_unlock(&fg_dispMu);
-    if (fg_dispStop || fg_dispSwapLost) return 0;
 
     afg_vkWaitForFences(fg_device, 1, &set->evalFence, VK_TRUE, UINT64_MAX);
     afg_vkResetFences(fg_device, 1, &set->evalFence);
@@ -1607,9 +1623,9 @@ int afg_present(unsigned frameIndex, const float *scene, const float *previous, 
     if (!fg_feature || fg_featW != fg_outputW || fg_featH != fg_outputH ||
         fg_featRW != fg_renderW || fg_featRH != fg_renderH || fg_featFmt != fg_swapFormat) {
         if (fg_feature) {
-            if (fg_sharedQueue) pthread_mutex_lock(&fg_queueMu);
+            pthread_mutex_lock(&fg_queueMu);
             afg_vkDeviceWaitIdle(fg_device);
-            if (fg_sharedQueue) pthread_mutex_unlock(&fg_queueMu);
+            pthread_mutex_unlock(&fg_queueMu);
             fg_ngxReleaseFeature(fg_feature);
             fg_feature = NULL;
         }
@@ -1762,6 +1778,9 @@ int afg_present(unsigned frameIndex, const float *scene, const float *previous, 
         snprintf(fg_statusText, sizeof(fg_statusText), fg_reflexReady ? "%ux active (NGX + Reflex)" : "%ux active (NGX)", fg_presentedFrames);
     else
         snprintf(fg_statusText, sizeof(fg_statusText), "Warming / suspended");
+    // Sleep once this frame is on its way, so the wait delays the next frame's input
+    // sampling and not a picture that is already finished.
+    fg_reflex_sleep(reflexId);
     return 1;
 }
 

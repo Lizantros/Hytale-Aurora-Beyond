@@ -381,7 +381,7 @@ void hz_capture(GLuint p, int capture, int origin, int frame, const float *scene
         return;
     if (!hz.loaded)
         load_world(scene + 132);
-    glBindImageTexture(0, hz.capture, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    glBindImageTexture(HZ_IMAGE_UNIT, hz.capture, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
     glProgramUniform2i(p, origin, hz.x, hz.z);
 }
 

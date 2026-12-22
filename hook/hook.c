@@ -1687,6 +1687,17 @@ static void shaft_release(void)
     g_shaftFrame = -2;
 }
 
+// The game's own binding on image unit 1, which the half-resolution shafts borrow.
+static struct { GLuint tex; GLint level; GLboolean layered; GLint layer; GLenum access, format; } g_gameRing;
+static void APIENTRY hook_glBindImageTexture(GLuint unit, GLuint tex, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format)
+{
+    if (unit == 1) {
+        g_gameRing.tex = tex; g_gameRing.level = level; g_gameRing.layered = layered;
+        g_gameRing.layer = layer; g_gameRing.access = access; g_gameRing.format = format;
+    }
+    r_glBindImageTexture(unit, tex, level, layered, layer, access, format);
+}
+
 static int shaft_bind(int w, int h)
 {
     if (!r_glBindImageTexture || !r_glMemoryBarrier || !r_glUniform2i || w <= 0 || h <= 0) return 0;
@@ -1843,7 +1854,9 @@ static void gi_draw(GLenum mode, GLint first, GLsizei count)
     r_glDrawArrays(mode, first, count);
     if (shafts) {
         r_glUniform1i(program->locShaftReady, 0);
-        r_glBindImageTexture(1, 0, 0, 0, 0, GL_READ_WRITE, GL_RGBA16F);
+        // Unit 1 is the game's K-buffer ring for order-independent transparency: give it back.
+        r_glBindImageTexture(1, g_gameRing.tex, g_gameRing.level, g_gameRing.layered, g_gameRing.layer,
+                             g_gameRing.tex ? g_gameRing.access : GL_READ_WRITE, g_gameRing.tex ? g_gameRing.format : GL_RGBA16F);
     }
     if (useHistory || shafts) r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
     r_glUniform1i(program->locPTPass, 0);
@@ -2814,7 +2827,7 @@ static void check_extras(GLuint prog, ProgRec *p)
     p->locHorizon = r_glGetUniformLocation(prog,"uHookHorizon");
     p->locHorizonValid = r_glGetUniformLocation(prog,"uHookHorizonValid");
     if (p->locHorizon >= 0) r_glUniform1i(p->locHorizon,HORIZON_UNIT);
-    if (p->locCapture >= 0) r_glUniform1i(r_glGetUniformLocation(prog,"auTerrainCapture"),0);
+    if (p->locCapture >= 0) r_glUniform1i(r_glGetUniformLocation(prog,"auTerrainCapture"),HZ_IMAGE_UNIT);
 #endif
     p->locVoxGeo = r_glGetUniformLocation(prog, "auVoxGeo");
     p->locVoxCol = r_glGetUniformLocation(prog, "auVoxCol");
@@ -5245,6 +5258,7 @@ static PROC hook_get_proc(const char *name)
     HOOK(glMapBufferRange) HOOK(glUnmapBuffer)
 #undef HOOK
     if (!strcmp(name, "glBindTexture")) { r_glBindTexture = (PFN_glBindTexture)p; return (PROC)glBindTexture; }
+    if (!strcmp(name, "glBindImageTexture")) { r_glBindImageTexture = (PFN_glBindImageTexture)p; return (PROC)hook_glBindImageTexture; }
     if (!strcmp(name, "glDrawArrays")) { r_glDrawArrays = (PFN_glDrawArrays)p; return (PROC)glDrawArrays; }
     if (!strcmp(name, "glDrawElements")) { r_glDrawElements = (PFN_glDrawElements)p; return (PROC)glDrawElements; }
     if (!strcmp(name, "glGetFramebufferAttachmentParameteriv"))
