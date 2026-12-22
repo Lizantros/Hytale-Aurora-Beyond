@@ -194,6 +194,8 @@ These keyboard shortcuts do not require Alt or Ctrl:
 | **Escape** | Close the menu. |
 | **Pause** | Shaders off / on, for quick comparisons. |
 
+For opt-in sparse light lists, adaptive sampling and GPU pass timings, see [Rendering benchmarks](docs/rendering-benchmarks.md). Both optimizations default to off.
+
 Open **Performance Overlay** to see rendered FPS, 10-second average, 1% and 0.1% lows, frame times, CPU and GPU load, memory and resolution. Choose **Frame rate** or **Detailed** and a corner to keep readings visible during play. The overlay starts off. Profiles preserve both choices. Hardware readings depend on driver support. Frame Generation output and the limiting factor are estimates.
 
 Changes apply instantly; default values and slider markers are yellow, including On/Off switches.

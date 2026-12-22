@@ -72,9 +72,18 @@ void AU_GIAccumulate(vec2 uv, vec3 playerPos, vec3 normal, inout vec3 gi, inout 
         float planeTolerance = AU_GI_PLANE_TOLERANCE + distanceToCamera * 0.002;
         float reachSquared = pow2(AU_GI_HISTORY_REACH + distanceToCamera * 0.02);
         float softening = pow2(0.01 + distanceToCamera * 0.002);
+        int accepted = 0;
         float weightSum = 0.0, lengthSum = 0.0, occlusionSum = 0.0;
         for (int sampleIndex = 0; sampleIndex < AU_GI_HISTORY_TAPS; sampleIndex++) {
-#if AU_GI_HISTORY_TAPS == 1
+#if AU_FAST_SAMPLING && AU_GI_HISTORY_TAPS == 9
+            // Try the bilinear footprint first. Expand to the remaining
+            // five neighbours only if at least one surface test failed.
+            if (sampleIndex == 4 && accepted == 4) break;
+            ivec2 quadrant = ivec2(step(vec2(0.5), fract(previousUV * vec2(size)))) * 2 - 1;
+            const ivec2 offsets[9] = ivec2[9](ivec2(0), ivec2(1,0), ivec2(0,1), ivec2(1),
+                ivec2(-1,0), ivec2(0,-1), ivec2(-1), ivec2(1,-1), ivec2(-1,1));
+            ivec2 samplePixel = clamp(previousPixel + quadrant * offsets[sampleIndex], ivec2(0), size - 1);
+#elif AU_GI_HISTORY_TAPS == 1
             ivec2 samplePixel = clamp(previousPixel, ivec2(0), size - 1);
 #elif AU_GI_HISTORY_TAPS == 4
             ivec2 samplePixel = clamp(ivec2(floor(previousUV * vec2(size) - 0.5)) + ivec2(sampleIndex & 1, sampleIndex >> 1), ivec2(0), size - 1);
@@ -89,6 +98,7 @@ void AU_GIAccumulate(vec2 uv, vec3 playerPos, vec3 normal, inout vec3 gi, inout 
             float distanceSquared = dot(difference, difference);
             if (age < 1.0 || abs(dot(difference, normal)) > planeTolerance || distanceSquared > reachSquared) continue;
             float sampleWeight = 1.0 / (softening + distanceSquared);
+            accepted++;
             weightSum += sampleWeight;
             lengthSum += age * sampleWeight;
             occlusionSum += float((metadata >> 6) & 255u) / 255.0 * sampleWeight;

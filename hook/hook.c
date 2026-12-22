@@ -526,7 +526,7 @@ typedef struct {
     int usesGI;
     int giDenoise, giTemporal, giLegacy;
     int giCompact, giLights;
-    GLint locPTPass, locLocalLightTiles;
+    GLint locPTPass, locLocalLightTiles, locScatter, locShafts, locShaftReady, locShaftSize;
     int usesDlss;
     GLint locDlssActive, locDlssRR;
     GLint locMaterials;      // uHookMaterials (terrain): per-tile block materials
@@ -1647,6 +1647,52 @@ static void gi_bind(int temporal, int raw, int divisor, int compact, int lights)
     r_glActiveTexture(GL_TEXTURE0 + g_activeUnit);
 }
 
+// Half-resolution shafts have a lifetime independent of GI history (including RR).
+static GLuint g_shaftTex;
+// Stack the current and previous half-size images on one image unit.
+static int g_shaftW, g_shaftH, g_shaftFrame = -2;
+
+static void shaft_release(void)
+{
+    if (!g_shaftTex) return;
+    PFN_glDeleteTextures del = (PFN_glDeleteTextures)GetProcAddress(g_real, "glDeleteTextures");
+    del(1, &g_shaftTex);
+    g_shaftTex = 0;
+    g_shaftFrame = -2;
+}
+
+static int shaft_bind(int w, int h)
+{
+    if (!r_glBindImageTexture || !r_glMemoryBarrier || !r_glUniform2i || w <= 0 || h <= 0) return 0;
+    if (!g_shaftTex || w != g_shaftW || h != g_shaftH) {
+        shaft_release();
+        PFN_glGenTextures gen = (PFN_glGenTextures)GetProcAddress(g_real, "glGenTextures");
+        PFN_glTexImage2D img = (PFN_glTexImage2D)GetProcAddress(g_real, "glTexImage2D");
+        PFN_glTexParameteri par = (PFN_glTexParameteri)GetProcAddress(g_real, "glTexParameteri");
+        GLint prev = 0;
+        r_glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+        gen(1, &g_shaftTex);
+        if (!g_shaftTex) return 0;
+        r_glBindTexture(GL_TEXTURE_2D, g_shaftTex);
+        par(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        GLint unpack = 0, allocated = 0;
+        PFN_glBindBuffer bind = (PFN_glBindBuffer)real_wglGetProcAddress("glBindBuffer");
+        void (APIENTRY *level)(GLenum, GLint, GLenum, GLint *) =
+            (void *)GetProcAddress(g_real, "glGetTexLevelParameteriv");
+        r_glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+        if (unpack) bind(GL_PIXEL_UNPACK_BUFFER, 0);
+        img(GL_TEXTURE_2D, 0, GL_RGBA16F, w, 2 * h, 0, GL_RGBA, GL_FLOAT, NULL);
+        if (unpack) bind(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack);
+        if (level) level(GL_TEXTURE_2D, 0, 0x1000 /* GL_TEXTURE_WIDTH */, &allocated);
+        r_glBindTexture(GL_TEXTURE_2D, prev);
+        if (allocated != w) { shaft_release(); return 0; }
+        g_shaftW = w;
+        g_shaftH = h;
+    }
+    r_glBindImageTexture(1, g_shaftTex, 0, 0, 0, GL_READ_WRITE, GL_RGBA16F);
+    return 1;
+}
+
 static void gi_draw(GLenum mode, GLint first, GLsizei count)
 {
     ProgRec *program = prog_rec(g_curProg, 0);
@@ -1669,7 +1715,8 @@ static void gi_draw(GLenum mode, GLint first, GLsizei count)
         r_glDrawArrays(mode, first, count);
         r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
     }
-    if (program->locLocalLightTiles >= 0) {
+    int shafts = 0;
+    if (program->locLocalLightTiles >= 0 || program->locShafts >= 0) {
         static void (APIENTRY *setViewport)(GLint, GLint, GLsizei, GLsizei);
         static GLboolean (APIENTRY *isEnabled)(GLenum);
         static void (APIENTRY *enable)(GLenum), (APIENTRY *disable)(GLenum);
@@ -1683,19 +1730,48 @@ static void gi_draw(GLenum mode, GLint first, GLsizei count)
         r_glGetIntegerv(GL_VIEWPORT, viewport);
         GLboolean scissor = isEnabled(0x0c11);
         if (scissor) disable(0x0c11);
-        profile_use("GI local light culling");
-        r_glUniform1i(program->locLocalLightTiles, 2);
-        r_glUniform1i(program->locPTPass, 2);
-        setViewport(0, 0, 32, 2048);
-        r_glDrawArrays(mode, first, count);
-        r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        if (program->locLocalLightTiles >= 0) {
+            profile_use("GI local light culling");
+            r_glUniform1i(program->locLocalLightTiles, 2);
+            r_glUniform1i(program->locPTPass, 2);
+            int scatter = program->locScatter >= 0 && viewport[2] >= 32 && viewport[3] >= 32;
+            if (scatter) r_glUniform1i(program->locScatter, 1);
+            setViewport(0, 0, 32, 2048);
+            r_glDrawArrays(mode, first, count);
+            r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            if (scatter) {
+                r_glUniform1i(program->locScatter, 2);
+                setViewport(0, 0, 32, 32);
+                r_glDrawArrays(mode, first, count);
+                r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+                r_glUniform1i(program->locScatter, 0);
+            }
+        }
+        int w = (viewport[2] + 1) / 2, h = (viewport[3] + 1) / 2;
+        if (program->locShafts >= 0 && !viewport[0] && !viewport[1] && shaft_bind(w, h)) {
+            profile_use("Half resolution shafts");
+            r_glUniform2i(program->locShaftSize, viewport[2], viewport[3]);
+            // Negative means a valid previous slice during the producer draw.
+            r_glUniform1i(program->locShaftReady, g_shaftFrame == g_frame - 1 ? -1 : 0);
+            g_shaftFrame = g_frame;
+            r_glUniform1i(program->locPTPass, 6);
+            setViewport(0, 0, w, h);
+            r_glDrawArrays(mode, first, count);
+            r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            shafts = 1;
+        }
         setViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
         if (scissor) enable(0x0c11);
     }
+    if (shafts) r_glUniform1i(program->locShaftReady, 1);
     profile_use(useHistory ? "GI Original + lighting" : "GI lighting");
     r_glUniform1i(program->locPTPass, rayReconstruction ? 5 : useHistory ? 3 : 4);
     r_glDrawArrays(mode, first, count);
-    if (useHistory) r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    if (shafts) {
+        r_glUniform1i(program->locShaftReady, 0);
+        r_glBindImageTexture(1, 0, 0, 0, 0, GL_READ_WRITE, GL_RGBA16F);
+    }
+    if (useHistory || shafts) r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
     r_glUniform1i(program->locPTPass, 0);
     if (program->locLocalLightTiles >= 0) r_glUniform1i(program->locLocalLightTiles, 0);
 }
@@ -2656,6 +2732,11 @@ static void check_extras(GLuint prog, ProgRec *p)
         {"auGIRaw", GI_TEX_RAW_RAD}, {"auGIRawPos", GI_TEX_RAW_POS}, {"auGIRawLight", GI_TEX_RAW_LIGHT}};
     p->usesGI = 0;
     p->locPTPass = r_glGetUniformLocation(prog, "uHookPTPass");
+    p->locShafts = r_glGetUniformLocation(prog, "auShafts");
+    p->locShaftSize = r_glGetUniformLocation(prog, "uHookShaftSize");
+    p->locShaftReady = r_glGetUniformLocation(prog, "uHookShaftReady");
+    if (p->locShafts >= 0) r_glUniform1i(p->locShafts, 1);
+    p->locScatter = r_glGetUniformLocation(prog, "uHookScatter");
     p->locLocalLightTiles = r_glGetUniformLocation(prog, "uHookLocalLightTiles");
     p->giDenoise = r_glGetUniformLocation(prog, "auGIRaw") >= 0;
     p->giTemporal = r_glGetUniformLocation(prog, "auGIHist") >= 0;
@@ -2666,6 +2747,7 @@ static void check_extras(GLuint prog, ProgRec *p)
         GLint loc = r_glGetUniformLocation(prog, giUni[i].name);
         if (loc >= 0) { r_glUniform1i(loc, giUni[i].unit); p->usesGI = 1; p->hasExtras = 1; }
     }
+    if (!strcmp(p->pname, "DeferredFS") && p->locShafts < 0) shaft_release();
     if (!p->usesGI && g_giProg == prog) { g_giProg = 0; gi_release(); }
     if (!strcmp(p->pname, "DeferredFS"))
         logf_("GI pipeline: voxel=%d denoise=%d temporal=%d fullscreen draws=%d local-light cull=%d",
@@ -2791,7 +2873,7 @@ typedef void (APIENTRY *PFN_glGetQueryObjectiv)(GLuint, GLenum, GLint *);
 
 #define PROF_MAX 1024
 static int g_profState;      // 0 idle, 1 armed, 2 recording, 3 collecting
-static int g_profN, g_profWait;
+static int g_profN, g_profWait, g_profRemaining, g_profWarmup;
 static GLuint g_profQ[PROF_MAX];
 static char g_profName[PROF_MAX][48];
 static LARGE_INTEGER g_fpsT0;
@@ -2812,11 +2894,14 @@ static void profile_frame_marker(void)
     }
 
     if (g_profState == 1) {
+        if (g_profWarmup > 0) { g_profWarmup--; return; }
         static PFN_glGenQueries gen;
         if (!gen) gen = (PFN_glGenQueries)real_wglGetProcAddress("glGenQueries");
         if (!g_profQ[0] && gen) gen(PROF_MAX, g_profQ);
+        if (!g_profQ[0]) { g_profState = 0; return; }
         g_profState = 2;
         g_profN = 0;
+        profile_use("PostEffectFS");
     } else if (g_profState == 2) {
         g_profState = 3;
         g_profWait = 0;
@@ -2840,6 +2925,16 @@ static void profile_collect(void)
     static PFN_glGetQueryObjectui64v get;
     if (!get) get = (PFN_glGetQueryObjectui64v)real_wglGetProcAddress("glGetQueryObjectui64v");
     if (!get || g_profN < 2) { g_profState = 0; return; }
+    static PFN_glGetQueryObjectiv check;
+    if (!check) check = (PFN_glGetQueryObjectiv)real_wglGetProcAddress("glGetQueryObjectiv");
+    if (!check || g_profN == PROF_MAX || g_profWait > 120) {
+        logf_("PROFILE aborted (missing queries, overflow or timeout)");
+        g_profState = 0;
+        return;
+    }
+    GLint ready = 0;
+    check(g_profQ[g_profN - 1], GL_QUERY_RESULT_AVAILABLE, &ready);
+    if (!ready) return;
     static uint64_t t[PROF_MAX];
     for (int i = 0; i < g_profN; i++) get(g_profQ[i], GL_QUERY_RESULT, &t[i]);
     // Aggregate durations per program name.
@@ -2864,7 +2959,8 @@ static void profile_collect(void)
         logf_("PROFILE %8.3f ms  %3dx  %s", ms[best], counts[best], names[best]);
         counts[best] = -1;
     }
-    g_profState = 0;
+    g_profState = --g_profRemaining > 0 ? 1 : 0;
+    if (!g_profState) logf_("PROFILE complete");
 }
 
 // Reads "#define NAME value" from include/AU_Settings.glsl (def when missing).
@@ -2945,6 +3041,7 @@ static void do_reload(void)
 {
     g_temporalHavePrevious = 0;
     g_temporalValid = 0;
+    g_shaftFrame = -2;
     settings_load();
     materials_reset();
     EnterCriticalSection(&g_lock);
@@ -2953,11 +3050,17 @@ static void do_reload(void)
     load_shares();
     load_textures_cfg();
     load_forward_cfg();
-    if (pack_flag("programs\\_profile")) {
+    int series = pack_flag("programs\\_benchmark");
+    if (series || pack_flag("programs\\_profile")) {
         wchar_t path[MAX_PATH];
-        pack_path(path, "programs\\_profile");
+        pack_path(path, series ? "programs\\_benchmark" : "programs\\_profile");
         DeleteFileW(path);
-        if (g_profState == 0) g_profState = 1;
+        if (g_profState == 0) {
+            g_profRemaining = series ? 200 : 1;
+            g_profWarmup = series ? 120 : 0;
+            g_profState = 1;
+            logf_("PROFILE begin %d", g_profRemaining);
+        }
     }
     if (pack_flag("programs\\_trace")) {
         wchar_t path[MAX_PATH];

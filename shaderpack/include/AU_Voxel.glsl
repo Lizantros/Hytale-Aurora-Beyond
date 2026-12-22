@@ -486,8 +486,53 @@ void AU_BuildLocalLightTileWord(int word, int tile, bool expandedTiles)
     else imageAtomicAnd(auLights, wordsAddress, ~(1u << uint(word)));
 }
 
+#if AU_FAST_LIGHTS
+// 32x32 fragments, one per cache slot. All masks must be cleared in a
+// separate draw before any emitter publishes bits. Keep slot order intact.
+uniform int uHookScatter;
+void AU_ScatterLight()
+{
+    int slot = int(gl_FragCoord.y) * 32 + int(gl_FragCoord.x);
+    if (uint(slot) >= min(imageLoad(auLights, ivec2(0)).r, AU_PT_MAX_LIGHTS)) return;
+    uint cell = imageLoad(auLights, ivec2(1 + slot * 2, 0)).r;
+    if (imageLoad(auLights, ivec2(2 + slot * 2, 0)).r == 0u) return;
+    float weight = AU_CachedLightWeight(uint(slot), cell);
+    if (weight <= 0.0) return;
+    imageStore(auLights, ivec2(1024 + slot, 4), uvec4(floatBitsToUint(weight)));
+    vec3 center = AU_EmitterPosition(ivec3(cell & 255u, (cell >> 8) & 127u, (cell >> 15) & 255u), cell);
+    float radius = AU_LOCAL_LIGHT_RANGE + AU_LOCAL_LIGHT_SOFTNESS;
+    ivec3 lo = ivec3(floor((center - radius - 0.001) / 16.0));
+    ivec3 hi = ivec3(floor((center + radius + 0.001) / 16.0));
+    for (int z = lo.z; z <= hi.z; ++z)
+    for (int y = lo.y; y <= hi.y; ++y)
+    for (int x = lo.x; x <= hi.x; ++x) {
+        ivec3 unwrapped = ivec3(x,y,z);
+        vec3 delta = max(abs(center - (vec3(unwrapped)*16.0 + 8.0)) - 8.0, 0.0);
+        if (dot(delta, delta) > radius * radius) continue;
+        ivec3 c = unwrapped & ivec3(15,7,15);
+        int tile = c.x | (c.y << 4) | (c.z << 7);
+        int word = slot >> 5;
+        int address = tile * 32 + word;
+        imageAtomicOr(auLights, ivec2(address & 2047, 5 + (address >> 11)), 1u << uint(slot & 31));
+        imageAtomicOr(auLights, ivec2(tile, 1), 1u << uint(word));
+    }
+}
+#endif
+
 void AU_BuildLocalLightTile(int tileRows)
 {
+#if AU_FAST_LIGHTS
+    if (uHookScatter == 2) { AU_ScatterLight(); return; }
+    if (uHookScatter == 1) {
+        int word = int(gl_FragCoord.x);
+        for (int tile = int(gl_FragCoord.y); tile < 2048; tile += max(1, tileRows)) {
+            int address = tile * 32 + word;
+            imageStore(auLights, ivec2(address & 2047, 5 + (address >> 11)), uvec4(0u));
+            if (word == 0) imageStore(auLights, ivec2(tile, 1), uvec4(0u));
+        }
+        return;
+    }
+#endif
     bool expandedTiles = uHookLocalLightTiles >= 2;
     for (int tile = int(gl_FragCoord.y); tile < (expandedTiles ? 2048 : 64); tile += max(tileRows, 1))
         AU_BuildLocalLightTileWord(int(gl_FragCoord.x), tile, expandedTiles);

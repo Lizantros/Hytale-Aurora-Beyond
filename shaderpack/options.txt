@@ -7,6 +7,8 @@
 !TAA_INFO | REMINDER/WARNING: | info | 0 | REMINDER/WARNING: Disable TAA in Hytale Graphics settings. It can cause shaking and ghosting. Aurora TAA and NVIDIA DLSS settings are separate.
 AU_MENU_KEY | Menu hotkey | key | 36 | Click or press Right, release held keys, then press a key. Escape cancels. Arrows, PgUp/PgDn and Pause are reserved. Saved across restarts; profiles keep it. Reset restores Home.
 !PACK | Shaders | bool
+AU_FAST_LIGHTS | Sparse light lists | bool | 0 | Experimental. Assign each colored light only to nearby cells. Requires matching hook.
+AU_FAST_SAMPLING | Adaptive sampling | bool | 0 | Experimental. Reduce shadow, shaft, GTAO and bounce sampling. Check thin edges and motion.
 AU_PRESET | Profile family | internal | 2
 AU_SCREEN_BRIGHTNESS | Brightness | range 0.0 2.0 0.05 | 1.0
 AU_CAVE_LIGHTING | Cave lighting % | range 0.0 500.0 25.0 | 250.0
