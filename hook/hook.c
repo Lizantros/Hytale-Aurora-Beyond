@@ -2791,7 +2791,7 @@ typedef void (APIENTRY *PFN_glGetQueryObjectiv)(GLuint, GLenum, GLint *);
 
 #define PROF_MAX 1024
 static int g_profState;      // 0 idle, 1 armed, 2 recording, 3 collecting
-static int g_profN, g_profWait;
+static int g_profN, g_profWait, g_profRemaining, g_profWarmup;
 static GLuint g_profQ[PROF_MAX];
 static char g_profName[PROF_MAX][48];
 static LARGE_INTEGER g_fpsT0;
@@ -2812,11 +2812,14 @@ static void profile_frame_marker(void)
     }
 
     if (g_profState == 1) {
+        if (g_profWarmup > 0) { g_profWarmup--; return; }
         static PFN_glGenQueries gen;
         if (!gen) gen = (PFN_glGenQueries)real_wglGetProcAddress("glGenQueries");
         if (!g_profQ[0] && gen) gen(PROF_MAX, g_profQ);
+        if (!g_profQ[0]) { g_profState = 0; return; }
         g_profState = 2;
         g_profN = 0;
+        profile_use("PostEffectFS");
     } else if (g_profState == 2) {
         g_profState = 3;
         g_profWait = 0;
@@ -2840,6 +2843,16 @@ static void profile_collect(void)
     static PFN_glGetQueryObjectui64v get;
     if (!get) get = (PFN_glGetQueryObjectui64v)real_wglGetProcAddress("glGetQueryObjectui64v");
     if (!get || g_profN < 2) { g_profState = 0; return; }
+    static PFN_glGetQueryObjectiv check;
+    if (!check) check = (PFN_glGetQueryObjectiv)real_wglGetProcAddress("glGetQueryObjectiv");
+    if (!check || g_profN == PROF_MAX || g_profWait > 120) {
+        logf_("PROFILE aborted (missing queries, overflow or timeout)");
+        g_profState = 0;
+        return;
+    }
+    GLint ready = 0;
+    check(g_profQ[g_profN - 1], GL_QUERY_RESULT_AVAILABLE, &ready);
+    if (!ready) return;
     static uint64_t t[PROF_MAX];
     for (int i = 0; i < g_profN; i++) get(g_profQ[i], GL_QUERY_RESULT, &t[i]);
     // Aggregate durations per program name.
@@ -2864,7 +2877,8 @@ static void profile_collect(void)
         logf_("PROFILE %8.3f ms  %3dx  %s", ms[best], counts[best], names[best]);
         counts[best] = -1;
     }
-    g_profState = 0;
+    g_profState = --g_profRemaining > 0 ? 1 : 0;
+    if (!g_profState) logf_("PROFILE complete");
 }
 
 // Reads "#define NAME value" from include/AU_Settings.glsl (def when missing).
@@ -2953,11 +2967,17 @@ static void do_reload(void)
     load_shares();
     load_textures_cfg();
     load_forward_cfg();
-    if (pack_flag("programs\\_profile")) {
+    int series = pack_flag("programs\\_benchmark");
+    if (series || pack_flag("programs\\_profile")) {
         wchar_t path[MAX_PATH];
-        pack_path(path, "programs\\_profile");
+        pack_path(path, series ? "programs\\_benchmark" : "programs\\_profile");
         DeleteFileW(path);
-        if (g_profState == 0) g_profState = 1;
+        if (g_profState == 0) {
+            g_profRemaining = series ? 200 : 1;
+            g_profWarmup = series ? 120 : 0;
+            g_profState = 1;
+            logf_("PROFILE begin %d", g_profRemaining);
+        }
     }
     if (pack_flag("programs\\_trace")) {
         wchar_t path[MAX_PATH];
