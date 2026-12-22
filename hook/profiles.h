@@ -6,6 +6,7 @@
 #define AU_OLD_DEFAULT_PROFILE (-3)
 
 static int g_menuProfileDelete = -1;
+static int g_menuProfileModified;
 static double g_menuProfileDeleteArmedAt, g_menuProfileDeleteUntil;
 static uint64_t g_menuProfileDeleteHash;
 
@@ -94,13 +95,13 @@ static void menu_profile_builtin(int selected)
     for (int index = 0; index < g_nMo; index++) {
         MenuOpt *entry = &g_mo[index];
         if (entry->present && !strncmp(entry->define, "AU_", 3) && strcmp(entry->define, "AU_MENU_KEY")
+            && strcmp(entry->define, "AU_DLSS_FRAMEGEN")
             && strncmp(entry->define, "AU_PERF_OVERLAY", 15)) entry->value = entry->def;
     }
     menu_profile_set("AU_PRESET", rtx ? 2 : 1);
     menu_profile_set("AU_DLSS", rtx && AU_HAS_DLSS);
     menu_profile_set("AU_GI_DENOISER", rtx && AU_HAS_DLSS ? 2 : 1);
     menu_profile_set("AU_RENDER_SCALE", rtx && AU_HAS_DLSS ? 77 : 100);
-    menu_profile_set("AU_DLSS_FRAMEGEN", 0);
     menu_profile_set("AU_PATH_TRACING", 0);
     menu_profile_set("AU_POLISH_SUNLIGHT", tier >= 2);
     menu_profile_set("AU_SHADOW_SAMPLES", quality[tier].shadowSamples);
@@ -165,6 +166,7 @@ static void menu_profile_apply(void)
     for (int index = 0; saved && index < g_nMo; index++) {
         MenuOpt *option = &g_mo[index];
         if (!option->present || strncmp(option->define, "AU_", 3) || !strcmp(option->define, "AU_MENU_KEY")
+            || !strcmp(option->define, "AU_DLSS_FRAMEGEN")
             || !strncmp(option->define, "AU_PERF_OVERLAY", 15)) continue;   // personal: profiles keep them
         char *end = NULL;
         char *token = find_define_value(saved, option->define, &end);
@@ -193,6 +195,7 @@ static void menu_profile_apply(void)
     menu_profile_set("AU_RENDER_SCALE", 100);
 #endif
     g_toggleOff = 0;
+    g_menuProfileModified = 0;
     g_menuWriteAt = 0;
     menu_save();
     InterlockedExchange(&g_reloadRequested, 1);
@@ -268,6 +271,7 @@ static void menu_profile_finish(void)
         return;
     }
     g_menuProfileChoice = slot + AU_BUILTIN_PROFILES;
+    g_menuProfileModified = 0;
     g_menuPresetNaming = 0;
     g_menuSearchFocus = 0;
     g_menuSearch[0] = 0;

@@ -6,10 +6,12 @@
 @ General
 !TAA_INFO | REMINDER/WARNING: | info | 0 | REMINDER/WARNING: Disable TAA in Hytale Graphics settings. It can cause shaking and ghosting. Aurora TAA and NVIDIA DLSS settings are separate.
 AU_MENU_KEY | Menu hotkey | key | 36 | Click or press Right, release held keys, then press a key. Escape cancels. Arrows, PgUp/PgDn and Pause are reserved. Saved across restarts; profiles keep it. Reset restores Home.
-!PACK | Shaders | bool
+!PACK | Shaders | bool | 1 | Turns the entire Aurora shader pack on or off (same as pressing Pause).
+AU_FAST_LIGHTS | Sparse light lists | bool | 0 | Experimental. Assigns each colored light only to nearby cells to reduce per-pixel light work.
+AU_FAST_SAMPLING | Adaptive sampling | bool | 0 | Experimental. Reduces shadow, shaft, GTAO and bounce sampling on flat areas to boost FPS.
 AU_PRESET | Profile family | internal | 2
-AU_SCREEN_BRIGHTNESS | Brightness | range 0.0 2.0 0.05 | 1.0
-AU_CAVE_LIGHTING | Cave lighting % | range 0.0 500.0 25.0 | 250.0
+AU_SCREEN_BRIGHTNESS | Brightness | range 0.0 2.0 0.05 | 1.0 | Overall brightness of shaded areas and nights (like Minecraft's brightness slider).
+AU_CAVE_LIGHTING | Cave lighting % | range 0.0 500.0 25.0 | 250.0 | Minimum ambient light in deep caves and unlit interiors. Lower makes caves darker.
 !RESET_ALL | Reset all categories | action | 0 | Restores every shader option to its shipped default. Click once to arm, then click again to confirm. Arrow keys cannot activate this button.
 
 @ Performance Overlay
@@ -26,10 +28,27 @@ AU_PERF_OVERLAY_POS | Overlay position | enum 0:Top_left 1:Top_right 2:Bottom_le
 !PERF_LIMIT | Limited by | info | 0 | A best guess at what holds the frame rate back right now: the GPU (busy above 92%), the game's render thread (above 85% of one core), or a frame limit / VSync when neither is busy.
 
 @ Profiles
-!PROFILE_SAVE | Save current settings as... | action | 0 | Enter a name in the field above while holding Alt, then press Enter or click Save name. Existing profiles are never overwritten.
+!PROFILE_SAVE | Save current settings as... | action | 0 | Enter a name in the field above, then press Enter or click Save name. Existing profiles are never overwritten.
 !PROFILE_EXPORT | Export saved profile | action | 0 | Apply a saved custom profile, then export it as a shareable GLSL file in shaderpack/presets/exports. Includes its name and settings. Existing exports are never overwritten.
 !PROFILE_DELETE | Delete saved profile | action | 0 | Apply a custom profile, then delete and confirm within five seconds. Current settings and exports stay. Default and quality presets cannot be deleted.
-!PROFILE | Quality profiles | list | -1 | Click a profile or press Right to apply it. RTX uses DLSS Quality+ at 77% with RR when supported. Non-RTX uses native resolution with DLSS off. Both offer Lowest through Ultra.
+!PROFILE | Quality profiles | list | -1 | Click a profile or press Right to apply it. Your Frame Generation, overlay and hotkey settings are preserved.
+
+@ Ray Tracing
+AU_PATH_TRACING | Path Tracing (Voxel RT) | bool | 0 | Full multi-bounce voxel ray-traced global illumination. Pair with NVIDIA DLSS Ray Reconstruction in GI denoising for the cleanest image.
+AU_PT_RAYS | Path tracing rays / pixel | range 1 8 1 | 3 | Number of voxel GI rays traced per pixel. Higher is cleaner and smoother but has a large GPU cost.
+AU_PT_REACH | Path tracing reach (blocks) | range 8.0 48.0 4.0 | 24.0 | Maximum distance (in blocks) that path-traced bounce light travels.
+AU_PT_SKY_LIGHT | Traced sky light | range 0.0 1.0 0.05 | 0.8 | Strength of ray-traced sky illumination entering openings, caves and interiors.
+AU_PT_GI_STRENGTH | Bounce light (path tracing) | range 0.0 4.0 0.1 | 1.5 | Intensity of colored indirect light bouncing between surfaces in Path Tracing mode.
+AU_PT_AMBIENT_BOUNCE | Multi-bounce sky light | range 0.0 2.0 0.1 | 1.0 | Strength of secondary ambient light bounces in Path Tracing mode.
+AU_VOXEL_DEBUG | Voxel grid debug view | enum 0:Off 1:Voxels 2:Blend | 0 | Visualizes the 3D voxel grid used for Path Tracing and colored light occlusion.
+
+@ Reflections & SSGI
+AU_RTX_GI_STRENGTH | Bounce light (SSGI) | range 0.0 3.0 0.1 | 1.0 | Intensity of screen-space bounce light when Path Tracing is off (sunlight and torches bouncing off nearby surfaces).
+AU_RTX_GI_AO | Ray-traced AO | range 0.0 1.0 0.05 | 0.55 | Darkens enclosed corners and overhangs using GI rays.
+AU_RTX_GI_RAYS | Screen-space GI rays | range 4 32 4 | 16 | Number of screen-space bounce rays per pixel (used when Path Tracing is off). Biggest GPU cost in the RTX preset.
+AU_RTX_GI_RADIUS | Screen-space GI reach | range 2.0 16.0 0.5 | 16.0 | How far (in blocks) screen-space bounce light searches for nearby surfaces.
+AU_RTX_SSR_STEPS | Material reflection steps | range 8 64 4 | 64 | Ray-march steps for glossy/metallic block reflections. Lower boosts FPS with rougher reflections.
+AU_SSR_REFINED | Refined reflections | bool | 1 | Pins every reflection hit to the surface (no stepping), rejects backfaces, fades uncertain hits to the sky, and blurs rough reflections with distance.
 
 @ Lighting
 AU_POLISH_SUNLIGHT | Outdoor sunlight | bool | 1 | Requires Surface detail & shading. On in Medium through Ultra for both profile families; off in Lowest and Low. Directional sky fill, sun colour, highlight protection and foliage. Individual controls below and in Shadows.
@@ -105,32 +124,15 @@ AU_MATERIAL_RELIEF | Smooth material relief | range 0.0 1.0 0.05 | 1.0 | Require
 AU_POLISH_SUN_SHADOWS | Sun-sized soft shadows | bool | 1 | Requires Outdoor sunlight and Contact-hardening shadows. Computes penumbrae from blocker distance and shadow-matrix scale rather than cascade index. Uses the existing sample budget. Contact shadow strength below also uses this switch.
 AU_POLISH_SUN_DIAMETER | Sun angular diameter (degrees) | range 0.1 3.0 0.05 | 0.75 | Requires Sun-sized soft shadows. Small gives firmer sun shadows; larger gives broader distant penumbrae. Shadow softness still scales the result; the existing blocker search limits maximum width.
 AU_POLISH_CONTACT_WEIGHT | Contact shadow strength | range 0.0 1.0 0.05 | 0.85 | Requires Sun-sized soft shadows. Controls the existing contact-shadow contribution so grass stays grounded without becoming black. Zero removes contact shadows only; terrain and cloud shadows remain.
-AU_SHADOW_SAMPLES | Shadow samples | range 4 64 4 | 48
-AU_PCSS | Contact-hardening shadows | bool | 1
-AU_SHADOW_SOFTNESS | Shadow softness | range 0.0 3.0 0.1 | 1.0
-AU_CONTACT_SHADOWS | Contact shadows | bool | 1
-AU_CONTACT_SHADOW_STEPS | Contact shadow steps | range 4 32 2 | 32
-AU_CONTACT_SHADOW_DISTANCE | Contact shadow distance | range 24.0 480.0 8.0 | 480.0
-AU_FAR_SHADOWS | Distant shadows | bool | 1
-AU_FAR_SHADOW_STEPS | Distant shadow steps | range 8 48 4 | 48
-AU_CLOTH_TRANSMIT | Sun through curtains / cloth | range 0.0 2.0 0.1 | 0.5
-
-@ Screen-space GI
-AU_RTX_GI_STRENGTH | Bounce light | range 0.0 3.0 0.1 | 1.0
-AU_RTX_GI_AO | Ray-traced AO | range 0.0 1.0 0.05 | 0.55
-AU_RTX_GI_RAYS | Screen-space rays (no PT) | range 4 32 4 | 16
-AU_RTX_GI_RADIUS | Screen-space reach (no PT) | range 2.0 16.0 0.5 | 16.0
-AU_RTX_SSR_STEPS | Material reflection steps | range 8 64 4 | 64
-AU_SSR_REFINED | Refined reflections | bool | 1 | Pins every reflection hit to the surface (no stepping), rejects the backs of surfaces, fades uncertain hits to the sky, and blurs rough reflections more the further the reflected surface is. Off restores the previous reflections.
-
-@ Path tracing
-AU_PATH_TRACING | Path tracing | bool | 0 | Voxel GI. Choose Original or NVIDIA DLSS Ray Reconstruction in the GI denoising tab.
-AU_PT_RAYS | Rays per pixel | range 1 8 1 | 3
-AU_PT_REACH | Ray reach | range 8.0 48.0 4.0 | 24.0
-AU_PT_SKY_LIGHT | Traced sky light | range 0.0 1.0 0.05 | 0.8
-AU_PT_GI_STRENGTH | Bounce light (path tracing) | range 0.0 4.0 0.1 | 1.5
-AU_PT_AMBIENT_BOUNCE | Multi-bounce sky light | range 0.0 2.0 0.1 | 1.0
-AU_VOXEL_DEBUG | Voxel view | enum 0:Off 1:Voxels 2:Blend | 0
+AU_SHADOW_SAMPLES | Shadow samples | range 4 64 4 | 48 | Filter samples per pixel for sun shadows. Higher gives smoother penumbrae at higher GPU cost.
+AU_PCSS | Contact-hardening shadows | bool | 1 | Shadows stay sharp near objects and soften further away based on blocker distance.
+AU_SHADOW_SOFTNESS | Shadow softness | range 0.0 3.0 0.1 | 1.0 | Overall blur radius of sun shadow edges.
+AU_CONTACT_SHADOWS | Contact shadows | bool | 1 | Short screen-space shadows for grass, plants and small props omitted from Hytale's shadow map.
+AU_CONTACT_SHADOW_STEPS | Contact shadow steps | range 4 32 2 | 32 | Ray-march steps for contact shadows. Lower saves GPU time on dense foliage.
+AU_CONTACT_SHADOW_DISTANCE | Contact shadow distance | range 24.0 480.0 8.0 | 480.0 | Maximum distance (in blocks) where contact shadows are traced.
+AU_FAR_SHADOWS | Distant shadows | bool | 1 | Screen-space sun shadows for hills and trees beyond the normal shadow-map range.
+AU_FAR_SHADOW_STEPS | Distant shadow steps | range 8 48 4 | 48 | Ray-march steps for distant shadows. Lower reduces GPU cost at long view distances.
+AU_CLOTH_TRANSMIT | Sun through curtains / cloth | range 0.0 2.0 0.1 | 0.5 | Allows sunlight to softly shine through thin two-sided cloth and curtain blocks.
 
 @ GI denoising
 AU_GI_DENOISER | Denoiser | enum 1:Original 2:NVIDIA_DLSS_RR | 2 | Original is the built-in single-pass denoiser. NVIDIA uses DLSS Ray Reconstruction when DLSS is enabled and supported; Original remains the fallback until that backend is ready.
@@ -173,42 +175,42 @@ AU_MIST_DISTANCE | Mist range | range 48.0 320.0 8.0 | 160.0 | Requires Ground m
 AU_MIST_SAMPLES | Mist quality | enum 8:Low 12:Medium 16:High | 12 | Requires Ground mist. Samples per pixel along the view ray.
 
 @ Clouds
-AU_CLOUDS | Volumetric clouds | bool | 1
-AU_CLOUD_AMOUNT | Cloud amount | range 0.0 2.0 0.1 | 1.0
-AU_CLOUD_SPEED | Cloud speed | range 0.0 4.0 0.25 | 1.0
-AU_CLOUD_LAYERS | Cloud layers | range 1 2 1 | 2
+AU_CLOUDS | Volumetric clouds | bool | 1 | Replaces Hytale's flat clouds with 3D ray-marched volumetric clouds lit by the sun.
+AU_CLOUD_AMOUNT | Cloud amount | range 0.0 2.0 0.1 | 1.0 | Controls how much of the sky is covered by volumetric clouds.
+AU_CLOUD_SPEED | Cloud speed | range 0.0 4.0 0.25 | 1.0 | How fast volumetric clouds drift across the sky.
+AU_CLOUD_LAYERS | Cloud layers | range 1 2 1 | 2 | One or two stacked altitude layers of volumetric clouds.
 AU_CLOUD_LIGHTING | Cloud lighting | enum 0:Classic 1:Detailed | 1 | Classic keeps the original palette. Detailed adds cloud self-shadowing and sunlit rims. Both layers share one ray budget; no extra history buffers.
 AU_CLOUD_LIGHT_SAMPLES | Cloud light samples | range 1 2 1 | 1 | Used by Detailed cloud lighting. More light samples trade view-ray samples for finer self-shadowing within the same noise-fetch budget.
 AU_CLOUD_STEP | Cloud ray step | range 4.0 64.0 2.0 | 8.0 | Smaller steps produce finer clouds at a higher GPU cost.
-AU_CLOUD_SHADOWS | Cloud shadows | bool | 1
+AU_CLOUD_SHADOWS | Cloud shadows | bool | 1 | Volumetric clouds cast moving soft shadows onto the terrain below.
 
 @ Light shafts
-AU_LIGHTSHAFTS | Light shafts | bool | 1
-AU_LIGHTSHAFT_SAMPLES | Light shaft samples | range 4 48 4 | 40
-AU_LIGHTSHAFT_STRENGTH | Strength | range 0.0 3.0 0.1 | 1.0
-AU_LIGHTSHAFT_HAZE | Open-air haze | range 0.0 1.0 0.05 | 0.4
-AU_LIGHTSHAFT_SCENE_AWARE | Forest / cave beams | range 0.0 1.0 0.05 | 1.0
-AU_LIGHTSHAFT_SCENE_BOOST | Beam boost | range 0.0 3.0 0.1 | 1.0
-AU_LIGHTSHAFT_SUNSET_I | Sunrise / sunset haze | range 0.0 1.0 0.05 | 0.5
-AU_LIGHTSHAFT_NIGHT_I | Moonlight haze | range 0.0 1.0 0.05 | 0.35
+AU_LIGHTSHAFTS | Light shafts | bool | 1 | Volumetric sun and moon god-rays shining through trees, overhangs and caves.
+AU_LIGHTSHAFT_SAMPLES | Light shaft samples | range 4 48 4 | 40 | Ray-march samples per pixel for light shafts. Higher is smoother but heavier on the GPU.
+AU_LIGHTSHAFT_STRENGTH | Strength | range 0.0 3.0 0.1 | 1.0 | Overall brightness of volumetric sun and moon shafts.
+AU_LIGHTSHAFT_HAZE | Open-air haze | range 0.0 1.0 0.05 | 0.4 | General atmospheric scatter in open sunlight.
+AU_LIGHTSHAFT_SCENE_AWARE | Forest / cave beams | range 0.0 1.0 0.05 | 1.0 | How strongly distinct shafts stand out when shining through gaps in leaves or roofs.
+AU_LIGHTSHAFT_SCENE_BOOST | Beam boost | range 0.0 3.0 0.1 | 1.0 | Extra brightness multiplier for forest and cave light beams.
+AU_LIGHTSHAFT_SUNSET_I | Sunrise / sunset haze | range 0.0 1.0 0.05 | 0.5 | Extra warm volumetric haze during sunrise and sunset.
+AU_LIGHTSHAFT_NIGHT_I | Moonlight haze | range 0.0 1.0 0.05 | 0.35 | Strength of cool moonlit volumetric haze at night.
 AU_LIGHT_FOG | Coloured light fog | bool | 0 | Requires Colored area lights. Torches, lanterns, glowing ores and coloured bulbs light the air around them in their own colour - a warm glow in a torch-lit cave, coloured haze around a bulb. Walls block it (checked against the voxel grid); a doorway lets a beam through. Removed lights leave no coloured air. Mostly visible in caves, interiors and at night.
 AU_LIGHT_FOG_DENSITY | Light fog density | range 0.1 4.0 0.1 | 1.0 | Requires Coloured light fog.
 AU_LIGHT_FOG_DISTANCE | Light fog range | range 8.0 64.0 4.0 | 24.0 | Requires Coloured light fog. How far from the camera glowing air is gathered.
 AU_LIGHT_FOG_SAMPLES | Light fog quality | enum 4:Low 6:Medium 8:High | 6 | Requires Coloured light fog. Steps along each view ray (one wall check per step).
 
 @ Water & glass
-AU_WATER | Shader water | bool | 1
-AU_WATER_SSR_STEPS | Water reflection steps | range 8 64 4 | 64
-AU_GLASS | Shader glass | bool | 1
-AU_GLASS_TINT | Glass tint | range 0.0 1.0 0.05 | 0.7
-AU_GLASS_ABSORB | Glass darkness | range 0.0 0.9 0.05 | 0.35
-AU_WATER_MODEL | Water colour model | enum 0:Classic 1:Enhanced | 1 | Enhanced absorbs light per colour along its path through the water, keeping Hytale's water tint as the colour that survives longest: clear shallow edges, deep water in the lake's own colour, and a dimmer bed in deep pools. Reflections keep their strength in shallow water. Underwater views are unchanged.
+AU_WATER | Shader water | bool | 1 | Animated 3D waves, reflections, depth colour and sun glints on water.
+AU_WATER_SSR_STEPS | Water reflection steps | range 8 64 4 | 64 | Ray-march steps for screen-space water reflections. Lower improves FPS near lakes and oceans.
+AU_GLASS | Shader glass | bool | 1 | Adds specular reflections and tinted absorption to glass blocks.
+AU_GLASS_TINT | Glass tint | range 0.0 1.0 0.05 | 0.7 | Colour tint strength on glass panes and blocks.
+AU_GLASS_ABSORB | Glass darkness | range 0.0 0.9 0.05 | 0.35 | How much light tinted glass absorbs.
+AU_WATER_MODEL | Water colour model | enum 0:Classic 1:Enhanced | 1 | Enhanced absorbs light per colour along its path through the water, keeping Hytale's water tint as the colour that survives longest: clear shallow edges, deep water in the lake's own colour, and a dimmer bed in deep pools.
 AU_WATER_CLARITY | Water clarity | range 0.25 3.0 0.05 | 1.0 | Requires the Enhanced water colour model. Higher values let light travel further through the water before it takes the water's colour.
-AU_WATER_REFRACTION | Refraction | range 0.0 4.0 0.25 | 2.0
-AU_WATER_FOAM | Shore foam | range 0.0 2.0 0.1 | 0.5
-AU_WATER_CAUSTICS | Underwater caustics | bool | 1
-AU_RAIN_PUDDLES | Rain puddles | bool | 1
-AU_RAIN_PUDDLE_STRENGTH | Puddle strength | range 0.0 2.0 0.1 | 1.0
+AU_WATER_REFRACTION | Refraction | range 0.0 4.0 0.25 | 2.0 | How strongly water waves bend the view of the riverbed beneath.
+AU_WATER_FOAM | Shore foam | range 0.0 2.0 0.1 | 0.5 | Brightness and width of white foam along shorelines.
+AU_WATER_CAUSTICS | Underwater caustics | bool | 1 | Animated rippling light patterns projected onto underwater surfaces.
+AU_RAIN_PUDDLES | Rain puddles | bool | 1 | Forms reflective wet puddles on open ground while it rains.
+AU_RAIN_PUDDLE_STRENGTH | Puddle strength | range 0.0 2.0 0.1 | 1.0 | How many rain puddles form and how strongly they reflect.
 
 @ Post-processing
 AU_TM_EXPOSURE | Exposure | range 0.5 2.0 0.05 | 1.00
@@ -233,9 +235,9 @@ AU_TAA | Temporal anti-aliasing | bool | 1
 AU_TAA_BLEND | TAA history weight | range 0.0 0.97 0.01 | 0.93 | Previous-frame TAA weight. Lower values reduce trails but may reveal more edge shimmer and noise.
 AU_TAA_CLIP | TAA history clipping | range 0.5 2.0 0.05 | 1.25 | TAA history-clipping tolerance. Lower values reject mismatched history more aggressively.
 @ NVIDIA DLSS
-AU_DLSS | Super Resolution / DLAA | bool | 1
-AU_RENDER_SCALE | Render resolution (live) | enum 0:Native 100:100%_DLAA 85:85%_Quality++ 77:77%_Quality+ 67:67%_Quality 58:58%_Balanced 50:50%_Performance 33:33%_Ultra_Performance | 77 | Changes the actual scene buffers without resizing the window. Quality+ and Quality++ use custom Aurora render ratios with NVIDIA's Quality mode. Keep Hytale Render Scale at 100 percent; enable DLSS to apply this setting.
-!DLSS_INFO | Active render size | info
+AU_DLSS | Super Resolution / DLAA | bool | 1 | NVIDIA AI upscaling and anti-aliasing (replaces TAA). Major FPS boost when paired with Render resolution below 100%.
+AU_RENDER_SCALE | Render resolution (live) | enum 0:Native 100:100%_DLAA 85:85%_Quality++ 77:77%_Quality+ 67:67%_Quality 58:58%_Balanced 50:50%_Performance 33:33%_Ultra_Performance | 77 | Internal render resolution upscaled by DLSS. Lower percentages significantly boost FPS. Keep Hytale's own Render Scale at 100%.
+!DLSS_INFO | Active render size | info | 0 | Current internal render size and upscaling quality mode reported by NVIDIA DLSS.
 AU_DLSS_SHARPNESS | DLSS sharpness | range 0.0 1.0 0.05 | 0.2 | Edge-limited sharpening after DLSS or Ray Reconstruction. Zero disables this pass. Independent of the pre-upscale Sharpening setting.
 AU_DLSS_PRESET | Super Resolution model | enum 0:NVIDIA_default 1:K_(sharpest) 2:J_(less_ghosting) | 0 | Selects the Super Resolution model. NVIDIA default lets the runtime choose.
 !DLSS_DENOISER_INFO | Lighting denoiser | info | 0 | Select Original or NVIDIA DLSS Ray Reconstruction in the GI denoising tab. NVIDIA requires DLSS enabled; 100 percent resolution uses DLAA with Ray Reconstruction.

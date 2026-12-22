@@ -66,6 +66,7 @@ static void menu_text(cairo_t *dc, const wchar_t *s, int x0, int y0, int x1, int
 static void menu_round(cairo_t *dc, int left, int top, int right, int bottom, int radius, unsigned color)
 {
     double corner = fmin(radius * 0.5, fmin(right - left, bottom - top) * 0.5);
+    if (corner < 0.0) corner = 0.0;
     linux_color(dc, color);
     cairo_new_sub_path(dc);
     cairo_arc(dc, right - corner, top + corner, corner, -1.57079632679, 0);
@@ -74,4 +75,73 @@ static void menu_round(cairo_t *dc, int left, int top, int right, int bottom, in
     cairo_arc(dc, left + corner, top + corner, corner, 3.14159265359, 4.71238898038);
     cairo_close_path(dc);
     cairo_fill(dc);
+}
+
+static void menu_stroke_round(cairo_t *dc, int left, int top, int right, int bottom, int radius, unsigned color, double lineWidth)
+{
+    double corner = fmin(radius * 0.5, fmin(right - left, bottom - top) * 0.5);
+    if (corner < 0.0) corner = 0.0;
+    cairo_save(dc);
+    linux_color(dc, color);
+    cairo_set_line_width(dc, lineWidth);
+    double inset = lineWidth * 0.5;
+    cairo_new_sub_path(dc);
+    cairo_arc(dc, right - corner - inset, top + corner + inset, fmax(0.0, corner - inset), -1.57079632679, 0);
+    cairo_arc(dc, right - corner - inset, bottom - corner - inset, fmax(0.0, corner - inset), 0, 1.57079632679);
+    cairo_arc(dc, left + corner + inset, bottom - corner - inset, fmax(0.0, corner - inset), 1.57079632679, 3.14159265359);
+    cairo_arc(dc, left + corner + inset, top + corner + inset, fmax(0.0, corner - inset), 3.14159265359, 4.71238898038);
+    cairo_close_path(dc);
+    cairo_stroke(dc);
+    cairo_restore(dc);
+}
+
+static void menu_text_wrap(cairo_t *dc, const wchar_t *s, int x0, int y0, int x1, int y1,
+                           LinuxFont font, unsigned c, int lineHeight)
+{
+    char text[1024];
+    au_to_utf8(text, sizeof text, s);
+    int maxW = x1 - x0;
+    if (maxW <= 10 || lineHeight <= 0) return;
+    cairo_save(dc);
+    cairo_rectangle(dc, x0, y0, maxW, y1 - y0);
+    cairo_clip(dc);
+    cairo_select_font_face(dc, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                           font.bold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(dc, font.px);
+    linux_color(dc, c);
+    char *p = text;
+    int y = y0;
+    while (*p && y + lineHeight <= y1 + 2) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        char line[512] = {0};
+        size_t lineLen = 0;
+        while (*p) {
+            char *wordStart = p;
+            while (*p && *p != ' ' && *p != '\n') p++;
+            size_t wordLen = (size_t)(p - wordStart);
+            char candidate[512];
+            size_t candLen = lineLen ? (size_t)snprintf(candidate, sizeof candidate, "%s %.*s", line, (int)wordLen, wordStart)
+                                     : (size_t)snprintf(candidate, sizeof candidate, "%.*s", (int)wordLen, wordStart);
+            if (candLen >= sizeof candidate) candLen = sizeof candidate - 1;
+            cairo_text_extents_t ext;
+            cairo_text_extents(dc, candidate, &ext);
+            if (lineLen > 0 && ext.x_advance > (double)maxW) {
+                p = wordStart;
+                break;
+            }
+            memcpy(line, candidate, candLen + 1);
+            lineLen = candLen;
+            if (*p == '\n') { p++; break; }
+            while (*p == ' ') p++;
+        }
+        if (lineLen > 0) {
+            cairo_text_extents_t ext;
+            cairo_text_extents(dc, line, &ext);
+            cairo_move_to(dc, x0, y + (lineHeight - ext.height) / 2.0 - ext.y_bearing);
+            cairo_show_text(dc, line);
+        }
+        y += lineHeight;
+    }
+    cairo_restore(dc);
 }

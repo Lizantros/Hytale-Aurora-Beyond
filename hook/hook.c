@@ -528,7 +528,7 @@ typedef struct {
     int usesGI;
     int giDenoise, giTemporal, giLegacy;
     int giCompact, giLights;
-    GLint locPTPass, locLocalLightTiles;
+    GLint locPTPass, locLocalLightTiles, locScatter, locShafts, locShaftReady, locShaftSize;
     int usesDlss;
     GLint locDlssActive, locDlssRR;
     GLint locMaterials;      // uHookMaterials (terrain): per-tile block materials
@@ -1649,6 +1649,52 @@ static void gi_bind(int temporal, int raw, int divisor, int compact, int lights)
     r_glActiveTexture(GL_TEXTURE0 + g_activeUnit);
 }
 
+// Half-resolution shafts have a lifetime independent of GI history (including RR).
+static GLuint g_shaftTex;
+// Stack the current and previous half-size images on one image unit.
+static int g_shaftW, g_shaftH, g_shaftFrame = -2;
+
+static void shaft_release(void)
+{
+    if (!g_shaftTex) return;
+    PFN_glDeleteTextures del = (PFN_glDeleteTextures)GetProcAddress(g_real, "glDeleteTextures");
+    del(1, &g_shaftTex);
+    g_shaftTex = 0;
+    g_shaftFrame = -2;
+}
+
+static int shaft_bind(int w, int h)
+{
+    if (!r_glBindImageTexture || !r_glMemoryBarrier || !r_glUniform2i || w <= 0 || h <= 0) return 0;
+    if (!g_shaftTex || w != g_shaftW || h != g_shaftH) {
+        shaft_release();
+        PFN_glGenTextures gen = (PFN_glGenTextures)GetProcAddress(g_real, "glGenTextures");
+        PFN_glTexImage2D img = (PFN_glTexImage2D)GetProcAddress(g_real, "glTexImage2D");
+        PFN_glTexParameteri par = (PFN_glTexParameteri)GetProcAddress(g_real, "glTexParameteri");
+        GLint prev = 0;
+        r_glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+        gen(1, &g_shaftTex);
+        if (!g_shaftTex) return 0;
+        r_glBindTexture(GL_TEXTURE_2D, g_shaftTex);
+        par(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        GLint unpack = 0, allocated = 0;
+        PFN_glBindBuffer bind = (PFN_glBindBuffer)real_wglGetProcAddress("glBindBuffer");
+        void (APIENTRY *level)(GLenum, GLint, GLenum, GLint *) =
+            (void *)GetProcAddress(g_real, "glGetTexLevelParameteriv");
+        r_glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+        if (unpack) bind(GL_PIXEL_UNPACK_BUFFER, 0);
+        img(GL_TEXTURE_2D, 0, GL_RGBA16F, w, 2 * h, 0, GL_RGBA, GL_FLOAT, NULL);
+        if (unpack) bind(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack);
+        if (level) level(GL_TEXTURE_2D, 0, 0x1000 /* GL_TEXTURE_WIDTH */, &allocated);
+        r_glBindTexture(GL_TEXTURE_2D, prev);
+        if (allocated != w) { shaft_release(); return 0; }
+        g_shaftW = w;
+        g_shaftH = h;
+    }
+    r_glBindImageTexture(1, g_shaftTex, 0, 0, 0, GL_READ_WRITE, GL_RGBA16F);
+    return 1;
+}
+
 static void gi_draw(GLenum mode, GLint first, GLsizei count)
 {
     ProgRec *program = prog_rec(g_curProg, 0);
@@ -1671,7 +1717,8 @@ static void gi_draw(GLenum mode, GLint first, GLsizei count)
         r_glDrawArrays(mode, first, count);
         r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
     }
-    if (program->locLocalLightTiles >= 0) {
+    int shafts = 0;
+    if (program->locLocalLightTiles >= 0 || program->locShafts >= 0) {
         static void (APIENTRY *setViewport)(GLint, GLint, GLsizei, GLsizei);
         static GLboolean (APIENTRY *isEnabled)(GLenum);
         static void (APIENTRY *enable)(GLenum), (APIENTRY *disable)(GLenum);
@@ -1685,19 +1732,48 @@ static void gi_draw(GLenum mode, GLint first, GLsizei count)
         r_glGetIntegerv(GL_VIEWPORT, viewport);
         GLboolean scissor = isEnabled(0x0c11);
         if (scissor) disable(0x0c11);
-        profile_use("GI local light culling");
-        r_glUniform1i(program->locLocalLightTiles, 2);
-        r_glUniform1i(program->locPTPass, 2);
-        setViewport(0, 0, 32, 2048);
-        r_glDrawArrays(mode, first, count);
-        r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        if (program->locLocalLightTiles >= 0) {
+            profile_use("GI local light culling");
+            r_glUniform1i(program->locLocalLightTiles, 2);
+            r_glUniform1i(program->locPTPass, 2);
+            int scatter = program->locScatter >= 0 && viewport[2] >= 32 && viewport[3] >= 32;
+            if (scatter) r_glUniform1i(program->locScatter, 1);
+            setViewport(0, 0, 32, 2048);
+            r_glDrawArrays(mode, first, count);
+            r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            if (scatter) {
+                r_glUniform1i(program->locScatter, 2);
+                setViewport(0, 0, 32, 32);
+                r_glDrawArrays(mode, first, count);
+                r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+                r_glUniform1i(program->locScatter, 0);
+            }
+        }
+        int w = (viewport[2] + 1) / 2, h = (viewport[3] + 1) / 2;
+        if (program->locShafts >= 0 && !viewport[0] && !viewport[1] && shaft_bind(w, h)) {
+            profile_use("Half resolution shafts");
+            r_glUniform2i(program->locShaftSize, viewport[2], viewport[3]);
+            // Negative means a valid previous slice during the producer draw.
+            r_glUniform1i(program->locShaftReady, g_shaftFrame == g_frame - 1 ? -1 : 0);
+            g_shaftFrame = g_frame;
+            r_glUniform1i(program->locPTPass, 6);
+            setViewport(0, 0, w, h);
+            r_glDrawArrays(mode, first, count);
+            r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            shafts = 1;
+        }
         setViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
         if (scissor) enable(0x0c11);
     }
+    if (shafts) r_glUniform1i(program->locShaftReady, 1);
     profile_use(useHistory ? "GI Original + lighting" : "GI lighting");
     r_glUniform1i(program->locPTPass, rayReconstruction ? 5 : useHistory ? 3 : 4);
     r_glDrawArrays(mode, first, count);
-    if (useHistory) r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    if (shafts) {
+        r_glUniform1i(program->locShaftReady, 0);
+        r_glBindImageTexture(1, 0, 0, 0, 0, GL_READ_WRITE, GL_RGBA16F);
+    }
+    if (useHistory || shafts) r_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
     r_glUniform1i(program->locPTPass, 0);
     if (program->locLocalLightTiles >= 0) r_glUniform1i(program->locLocalLightTiles, 0);
 }
@@ -2673,6 +2749,11 @@ static void check_extras(GLuint prog, ProgRec *p)
         {"auGIRaw", GI_TEX_RAW_RAD}, {"auGIRawPos", GI_TEX_RAW_POS}, {"auGIRawLight", GI_TEX_RAW_LIGHT}};
     p->usesGI = 0;
     p->locPTPass = r_glGetUniformLocation(prog, "uHookPTPass");
+    p->locShafts = r_glGetUniformLocation(prog, "auShafts");
+    p->locShaftSize = r_glGetUniformLocation(prog, "uHookShaftSize");
+    p->locShaftReady = r_glGetUniformLocation(prog, "uHookShaftReady");
+    if (p->locShafts >= 0) r_glUniform1i(p->locShafts, 1);
+    p->locScatter = r_glGetUniformLocation(prog, "uHookScatter");
     p->locLocalLightTiles = r_glGetUniformLocation(prog, "uHookLocalLightTiles");
     p->giDenoise = r_glGetUniformLocation(prog, "auGIRaw") >= 0;
     p->giTemporal = r_glGetUniformLocation(prog, "auGIHist") >= 0;
@@ -2683,6 +2764,7 @@ static void check_extras(GLuint prog, ProgRec *p)
         GLint loc = r_glGetUniformLocation(prog, giUni[i].name);
         if (loc >= 0) { r_glUniform1i(loc, giUni[i].unit); p->usesGI = 1; p->hasExtras = 1; }
     }
+    if (!strcmp(p->pname, "DeferredFS") && p->locShafts < 0) shaft_release();
     if (!p->usesGI && g_giProg == prog) { g_giProg = 0; gi_release(); }
     if (!strcmp(p->pname, "DeferredFS"))
         logf_("GI pipeline: voxel=%d denoise=%d temporal=%d fullscreen draws=%d local-light cull=%d",
@@ -2808,7 +2890,7 @@ typedef void (APIENTRY *PFN_glGetQueryObjectiv)(GLuint, GLenum, GLint *);
 
 #define PROF_MAX 1024
 static int g_profState;      // 0 idle, 1 armed, 2 recording, 3 collecting
-static int g_profN, g_profWait;
+static int g_profN, g_profWait, g_profRemaining, g_profWarmup;
 static GLuint g_profQ[PROF_MAX];
 static char g_profName[PROF_MAX][48];
 static LARGE_INTEGER g_fpsT0;
@@ -2829,11 +2911,14 @@ static void profile_frame_marker(void)
     }
 
     if (g_profState == 1) {
+        if (g_profWarmup > 0) { g_profWarmup--; return; }
         static PFN_glGenQueries gen;
         if (!gen) gen = (PFN_glGenQueries)real_wglGetProcAddress("glGenQueries");
         if (!g_profQ[0] && gen) gen(PROF_MAX, g_profQ);
+        if (!g_profQ[0]) { g_profState = 0; return; }
         g_profState = 2;
         g_profN = 0;
+        profile_use("PostEffectFS");
     } else if (g_profState == 2) {
         g_profState = 3;
         g_profWait = 0;
@@ -2857,6 +2942,16 @@ static void profile_collect(void)
     static PFN_glGetQueryObjectui64v get;
     if (!get) get = (PFN_glGetQueryObjectui64v)real_wglGetProcAddress("glGetQueryObjectui64v");
     if (!get || g_profN < 2) { g_profState = 0; return; }
+    static PFN_glGetQueryObjectiv check;
+    if (!check) check = (PFN_glGetQueryObjectiv)real_wglGetProcAddress("glGetQueryObjectiv");
+    if (!check || g_profN == PROF_MAX || g_profWait > 120) {
+        logf_("PROFILE aborted (missing queries, overflow or timeout)");
+        g_profState = 0;
+        return;
+    }
+    GLint ready = 0;
+    check(g_profQ[g_profN - 1], GL_QUERY_RESULT_AVAILABLE, &ready);
+    if (!ready) return;
     static uint64_t t[PROF_MAX];
     for (int i = 0; i < g_profN; i++) get(g_profQ[i], GL_QUERY_RESULT, &t[i]);
     // Aggregate durations per program name.
@@ -2881,7 +2976,8 @@ static void profile_collect(void)
         logf_("PROFILE %8.3f ms  %3dx  %s", ms[best], counts[best], names[best]);
         counts[best] = -1;
     }
-    g_profState = 0;
+    g_profState = --g_profRemaining > 0 ? 1 : 0;
+    if (!g_profState) logf_("PROFILE complete");
 }
 
 // Reads "#define NAME value" from include/AU_Settings.glsl (def when missing).
@@ -2962,6 +3058,7 @@ static void do_reload(void)
 {
     g_temporalHavePrevious = 0;
     g_temporalValid = 0;
+    g_shaftFrame = -2;
     settings_load();
     materials_reset();
     EnterCriticalSection(&g_lock);
@@ -2970,11 +3067,17 @@ static void do_reload(void)
     load_shares();
     load_textures_cfg();
     load_forward_cfg();
-    if (pack_flag("programs\\_profile")) {
+    int series = pack_flag("programs\\_benchmark");
+    if (series || pack_flag("programs\\_profile")) {
         wchar_t path[MAX_PATH];
-        pack_path(path, "programs\\_profile");
+        pack_path(path, series ? "programs\\_benchmark" : "programs\\_profile");
         DeleteFileW(path);
-        if (g_profState == 0) g_profState = 1;
+        if (g_profState == 0) {
+            g_profRemaining = series ? 200 : 1;
+            g_profWarmup = series ? 120 : 0;
+            g_profState = 1;
+            logf_("PROFILE begin %d", g_profRemaining);
+        }
     }
     if (pack_flag("programs\\_trace")) {
         wchar_t path[MAX_PATH];
@@ -3134,6 +3237,7 @@ static volatile LONG g_menuOpen;
 static volatile LONG g_menuTAAWarningPending;
 static int g_menuMouseMode;
 static int g_menuPresetNaming, g_menuProfileChoice = -1;
+static int g_menuHoverRow = -1, g_menuHoverTab = -1;
 static void menu_profiles_load(MenuOpt *option);
 static void menu_profile_action(const char *name);
 static void menu_profile_finish(void);
@@ -3699,7 +3803,8 @@ static void menu_change(int dir, int reset)
     }
     if (fabs(v - m->value) < 1e-9) return;
     m->value = v;
-    if (strcmp(m->define, "AU_MENU_KEY")) g_menuProfileChoice = -1;
+    if (strcmp(m->define, "AU_MENU_KEY") && strcmp(m->define, "AU_DLSS_FRAMEGEN")
+        && strncmp(m->define, "AU_PERF_OVERLAY", 15)) g_menuProfileModified = 1;
     if (!strcmp(m->define, "AU_PATH_TRACING") && v > 0.5) menu_profile_set("AU_PRESET", 2);
     if (m->kind == MO_PACK) {
         g_toggleOff = v < 0.5;
@@ -3741,7 +3846,8 @@ static void menu_pointer_range(int optionIndex)
     if (value > option->max) value = option->max;
     if (fabs(value - option->value) < 1e-9) return;
     option->value = value;
-    g_menuProfileChoice = -1;
+    if (strcmp(option->define, "AU_MENU_KEY") && strcmp(option->define, "AU_DLSS_FRAMEGEN")
+        && strncmp(option->define, "AU_PERF_OVERLAY", 15)) g_menuProfileModified = 1;
     g_menuWriteAt = now_sec() + 0.35;
     _snwprintf(g_menuStatus, 96, L"Applying...");
     g_menuDirty = 1;
@@ -3753,6 +3859,11 @@ static void menu_pointer(int clicked)
     if (layout->width <= 0 || layout->height <= 0) return;
     if (g_menuSDLReady && (g_menuPointerX < layout->x || g_menuPointerX >= layout->x + layout->width
         || g_menuPointerY < layout->y || g_menuPointerY >= layout->y + layout->height)) {
+        if (g_menuHoverRow != -1 || g_menuHoverTab != -1) {
+            g_menuHoverRow = -1;
+            g_menuHoverTab = -1;
+            g_menuDirty = 1;
+        }
         if (g_menuDragging >= 0) menu_pointer_range(g_menuDragging);
         return;
     }
@@ -3761,11 +3872,28 @@ static void menu_pointer(int clicked)
     if (g_menuPointerY < layout->y) g_menuPointerY = (float)layout->y;
     if (g_menuPointerY >= layout->y + layout->height) g_menuPointerY = (float)(layout->y + layout->height - 1);
     if (g_menuDragging >= 0) menu_pointer_range(g_menuDragging);
-    g_menuDirty = 1;
-    if (!clicked || now_sec() - g_menuLastClick < 0.12) return;
-    g_menuLastClick = now_sec();
     int pointerX = (int)g_menuPointerX - layout->x;
     int pointerY = (int)g_menuPointerY - layout->y;
+    int hoverTab = -1, hoverRow = -1;
+    if (pointerX < layout->rail && pointerY >= layout->title && pointerY < layout->height - layout->footer) {
+        int tabHeight = (layout->height - layout->title - layout->footer - layout->pad) / (g_menuTabCount > 0 ? g_menuTabCount : 1);
+        if (tabHeight < 1) tabHeight = 1;
+        int tab = (pointerY - layout->title - layout->pad / 2) / tabHeight;
+        if (tab >= 0 && tab < g_menuTabCount) hoverTab = tab;
+    } else if (pointerX >= layout->rail && pointerY >= layout->contentTop && pointerY < layout->height - layout->footer) {
+        int row = (pointerY - layout->contentTop) / layout->row;
+        int visible = g_moTop + row;
+        if (row >= 0 && row < layout->rows && visible >= 0 && visible < g_menuVisibleCount)
+            hoverRow = g_menuVisible[visible];
+    }
+    if (hoverTab != g_menuHoverTab || hoverRow != g_menuHoverRow) {
+        g_menuHoverTab = hoverTab;
+        g_menuHoverRow = hoverRow;
+        g_menuDirty = 1;
+    }
+    if (!clicked || now_sec() - g_menuLastClick < 0.12) return;
+    g_menuDirty = 1;
+    g_menuLastClick = now_sec();
     if (pointerY < layout->title && pointerX > layout->width - layout->row) {
         g_menuOpen = 0;
         g_menuDragging = -1;
@@ -4202,6 +4330,45 @@ static void menu_surface_alpha(int alpha, int radius)
         }
 }
 
+static void menu_perf_impact(const char *define, const wchar_t **label, COLORREF *bg, COLORREF *fg)
+{
+    // OptiFine-style performance impact magnitude per option.
+    if (!strcmp(define, "AU_DLSS") || !strcmp(define, "AU_RENDER_SCALE") || !strcmp(define, "AU_DLSS_FRAMEGEN")
+        || !strcmp(define, "AU_FAST_LIGHTS") || !strcmp(define, "AU_FAST_SAMPLING")) {
+        *label = L"Impact: Boosts FPS"; *bg = RGB(16, 58, 45); *fg = RGB(74, 222, 128);
+    } else if (!strcmp(define, "AU_PATH_TRACING") || !strcmp(define, "AU_PT_RAYS") || !strcmp(define, "AU_PT_REACH")
+        || !strcmp(define, "AU_RTX_GI_RAYS")) {
+        *label = L"Impact: Very High"; *bg = RGB(78, 24, 30); *fg = RGB(251, 113, 133);
+    } else if (!strcmp(define, "AU_SHADOW_SAMPLES") || !strcmp(define, "AU_PCSS") || !strcmp(define, "AU_RTX_SSR_STEPS")
+        || !strcmp(define, "AU_WATER_SSR_STEPS") || !strcmp(define, "AU_CLOUD_STEP") || !strcmp(define, "AU_LIGHTSHAFT_SAMPLES")
+        || !strcmp(define, "AU_LOCAL_LIGHTS") || !strcmp(define, "AU_LOCAL_LIGHT_BUDGET") || !strcmp(define, "AU_LIGHT_FOG")
+        || !strcmp(define, "AU_LIGHT_FOG_SAMPLES") || !strcmp(define, "AU_GI_DENOISER") || !strcmp(define, "AU_RTX_GI_RADIUS")) {
+        *label = L"Impact: High"; *bg = RGB(76, 40, 18); *fg = RGB(251, 146, 60);
+    } else if (!strcmp(define, "AU_CLOUDS") || !strcmp(define, "AU_CLOUD_LAYERS") || !strcmp(define, "AU_CLOUD_SHADOWS")
+        || !strcmp(define, "AU_CLOUD_LIGHTING") || !strcmp(define, "AU_LIGHTSHAFTS") || !strcmp(define, "AU_AO_METHOD")
+        || !strcmp(define, "AU_GTAO_QUALITY") || !strcmp(define, "AU_SSS") || !strcmp(define, "AU_SSS_VOXEL")
+        || !strcmp(define, "AU_SSS_TRACE_STEPS") || !strcmp(define, "AU_WATER") || !strcmp(define, "AU_FAR_SHADOWS")
+        || !strcmp(define, "AU_FAR_SHADOW_STEPS") || !strcmp(define, "AU_CONTACT_SHADOWS") || !strcmp(define, "AU_CONTACT_SHADOW_STEPS")
+        || !strcmp(define, "AU_MIST") || !strcmp(define, "AU_MIST_SAMPLES") || !strcmp(define, "AU_GI_HISTORY_TAPS")
+        || !strcmp(define, "AU_GI_TEMPORAL_FILTER") || !strcmp(define, "AU_SSGI_DENOISE") || !strcmp(define, "AU_PT_DENOISE")
+        || !strcmp(define, "AU_LOCAL_LIGHT_CANDIDATES") || !strcmp(define, "AU_RAIN_PUDDLES")) {
+        *label = L"Impact: Medium"; *bg = RGB(72, 56, 18); *fg = RGB(250, 204, 21);
+    } else if (!strcmp(define, "AU_MATERIALS") || !strcmp(define, "AU_GENERATED_NORMALS") || !strcmp(define, "AU_WATER_CAUSTICS")
+        || !strcmp(define, "AU_GLASS") || !strcmp(define, "AU_SSR_REFINED") || !strcmp(define, "AU_BLOOM")
+        || !strcmp(define, "AU_LENSFLARE") || !strcmp(define, "AU_AURORA") || !strcmp(define, "AU_RAINBOWS")
+        || !strcmp(define, "AU_ATMOSPHERE_MODEL") || !strcmp(define, "AU_WATER_MODEL") || !strcmp(define, "AU_TAA")
+        || !strcmp(define, "AU_GI_SPATIAL_FILTER") || !strcmp(define, "AU_POLISH_ENABLE") || !strcmp(define, "AU_POLISH_SUNLIGHT")
+        || !strcmp(define, "AU_POLISH_SUN_SHADOWS") || !strcmp(define, "AU_SUBSURFACE") || !strcmp(define, "AU_LIGHT_HIGHLIGHT")
+        || !strcmp(define, "AU_CONTACT_SHADOW_DISTANCE") || !strcmp(define, "AU_SSS_TRACE_DISTANCE") || !strcmp(define, "AU_LOCAL_LIGHT_RANGE")
+        || !strcmp(define, "AU_MIST_DISTANCE") || !strcmp(define, "AU_LIGHT_FOG_DISTANCE") || !strcmp(define, "AU_DLSS_SHARPNESS")) {
+        *label = L"Impact: Low"; *bg = RGB(18, 52, 66); *fg = RGB(56, 189, 248);
+    } else if (define[0] == '!') {
+        *label = L""; *bg = RGB(22, 30, 42); *fg = RGB(148, 163, 184);
+    } else {
+        *label = L"Impact: Minimal"; *bg = RGB(24, 34, 48); *fg = RGB(148, 163, 184);
+    }
+}
+
 static void menu_render(int screenWidth, int screenHeight)
 {
     double scale = screenHeight / 1080.0;
@@ -4209,29 +4376,28 @@ static void menu_render(int screenWidth, int screenHeight)
     if (scale > 2.0) scale = 2.0;
     MenuLayout *layout = &g_menuLayout;
     layout->pad = (int)(12 * scale);
-    layout->width = (int)(570 * scale);
+    layout->width = (int)(680 * scale);
     if (layout->width > screenWidth - layout->pad * 2) layout->width = screenWidth - layout->pad * 2;
-    layout->height = (int)(640 * scale);
+    layout->height = (int)(720 * scale);
     if (layout->height > screenHeight - layout->pad * 2) layout->height = screenHeight - layout->pad * 2;
-    layout->footerButtonTop = layout->height - (int)(31 * scale);
-    layout->footerButtonBottom = layout->height - (int)(7 * scale);
-    layout->rail = (int)(178 * scale);
-    layout->title = (int)(60 * scale);
-    layout->footer = (int)(104 * scale);
-    layout->row = (int)(58 * scale);
+    layout->footerButtonTop = layout->height - (int)(32 * scale);
+    layout->footerButtonBottom = layout->height - (int)(8 * scale);
+    layout->rail = (int)(172 * scale);
+    layout->title = (int)(54 * scale);
+    layout->footer = (int)(136 * scale);
+    layout->row = (int)(48 * scale);
     if (g_menuTab < g_menuTabCount && !wcscmp(g_menuTabs[g_menuTab].label, L"Profiles") && !*g_menuSearch)
-        layout->row = (int)(38 * scale);
-    layout->contentTop = layout->title + (int)(88 * scale);
+        layout->row = (int)(36 * scale);
+    layout->contentTop = layout->title + (int)(82 * scale);
     int perfTab = !*g_menuSearch && g_menuTab < g_menuTabCount && !wcscmp(g_menuTabs[g_menuTab].label, L"Performance Overlay");
     if (perfTab) {
-        layout->width = (int)fmin(screenWidth - 2 * layout->pad, 650 * scale);
         layout->row = (layout->height - layout->footer - layout->contentTop) / 11;
         if (layout->row < 1) layout->row = 1;
     }
     layout->rows = (layout->height - layout->footer - layout->contentTop) / layout->row;
     if (layout->rows < 1) layout->rows = 1;
     layout->controlX = layout->rail + layout->pad;
-    layout->x = layout->pad;
+    layout->x = (int)(16 * scale);
     layout->y = (screenHeight - layout->height) / 2;
     int selected = menu_visible_index(g_moSel);
     if (selected >= 0) {
@@ -4246,69 +4412,101 @@ static void menu_render(int screenWidth, int screenHeight)
     if (width <= 0 || height <= 0) return;
     MenuDC dc = menu_surface(width, height, scale);
     if (!dc) return;
-    menu_fill(dc, 0, 0, width, height, RGB(13, 20, 29));
-    menu_fill(dc, 0, layout->title, layout->rail, height - layout->footer, RGB(10, 16, 24));
-    for (int stripe = 0; stripe < layout->title; stripe++)
-        menu_fill(dc, 0, stripe, width, stripe + 1, RGB(22 - stripe * 5 / layout->title, 36 - stripe * 9 / layout->title, 49 - stripe * 12 / layout->title));
-    menu_fill(dc, pad, layout->title - 2, width - pad, layout->title - 1, RGB(47, 85, 91));
-    menu_text(dc, L"Aurora", pad + (int)(6 * scale), (int)(4 * scale), width / 2, layout->title / 2 + (int)(6 * scale),
-              g_fBold, RGB(158, 243, 221), DT_LEFT);
-    menu_text(dc, L"Shader settings", pad + (int)(6 * scale), layout->title / 2, width / 2, layout->title - (int)(5 * scale),
-              g_fSmall, RGB(129, 153, 174), DT_LEFT);
-    int badgeLeft = width - (int)(150 * scale), badgeRight = width - layout->row;
-    menu_round(dc, badgeLeft, (int)(17 * scale), badgeRight, (int)(42 * scale), (int)(16 * scale),
-               g_menuMouseMode ? RGB(26, 75, 69) : RGB(30, 42, 58));
-    menu_text(dc, g_menuMouseMode ? L"EDITING" : L"LIVE VIEW", badgeLeft, (int)(17 * scale), badgeRight, (int)(42 * scale),
-              g_fSmall, g_menuMouseMode ? RGB(154, 243, 211) : RGB(159, 188, 224), DT_CENTER);
-    menu_text(dc, L"\x00D7", width - layout->row, 0, width - pad / 2, layout->title, g_fBold, RGB(173, 195, 218), DT_CENTER);
+
+    // Obsidian Glass shell
+    menu_fill(dc, 0, 0, width, height, RGB(11, 15, 23));
+    menu_fill(dc, 0, layout->title, layout->rail, height - layout->footer, RGB(14, 20, 31));
+    menu_fill(dc, 0, 0, width, layout->title, RGB(15, 22, 34));
+    menu_fill(dc, 0, layout->title - 1, width, layout->title, RGB(30, 41, 59));
+    menu_fill(dc, layout->rail - 1, layout->title, layout->rail, height - layout->footer, RGB(26, 36, 52));
+    // Subtle top accent bar
+    menu_fill(dc, 0, 0, width, (int)(2 * scale), RGB(45, 212, 191));
+
+    menu_text(dc, L"AURORA", pad + (int)(6 * scale), (int)(7 * scale), width / 2, (int)(30 * scale),
+              g_fBold, RGB(241, 245, 249), DT_LEFT);
+    menu_text(dc, L"Shaders  \x00B7  Hytale", pad + (int)(6 * scale), (int)(28 * scale), width / 2, layout->title - (int)(5 * scale),
+              g_fSmall, RGB(100, 116, 139), DT_LEFT);
+
+    int badgeLeft = width - (int)(164 * scale), badgeRight = width - (int)(52 * scale);
+    menu_round(dc, badgeLeft, (int)(14 * scale), badgeRight, (int)(39 * scale), (int)(20 * scale),
+               g_menuMouseMode ? RGB(17, 66, 58) : RGB(22, 31, 46));
+#ifndef _WIN32
+    menu_stroke_round(dc, badgeLeft, (int)(14 * scale), badgeRight, (int)(39 * scale), (int)(20 * scale),
+                      g_menuMouseMode ? RGB(45, 212, 191) : RGB(42, 56, 78), 1.0);
+#endif
+    menu_text(dc, g_menuMouseMode ? L"MOUSE ACTIVE" : L"HOLD CTRL", badgeLeft, (int)(14 * scale), badgeRight, (int)(39 * scale),
+              g_fSmall, g_menuMouseMode ? RGB(94, 234, 212) : RGB(148, 163, 184), DT_CENTER);
+
+    int closeLeft = width - (int)(42 * scale), closeRight = width - pad;
+    menu_round(dc, closeLeft, (int)(14 * scale), closeRight, (int)(39 * scale), (int)(12 * scale), RGB(26, 35, 50));
+    menu_text(dc, L"\x00D7", closeLeft, (int)(13 * scale), closeRight, (int)(39 * scale), g_fBold, RGB(180, 198, 220), DT_CENTER);
+
+    // Sidebar tabs
     int tabHeight = (height - layout->title - layout->footer - pad) / (g_menuTabCount > 0 ? g_menuTabCount : 1);
     if (tabHeight < 1) tabHeight = 1;
     for (int tab = 0; tab < g_menuTabCount; tab++) {
         int top = layout->title + pad / 2 + tab * tabHeight;
         int active = tab == g_menuTab && !*g_menuSearch;
+        int hovered = tab == g_menuHoverTab && !active;
         if (active) {
-            menu_round(dc, pad / 2, top + 3, layout->rail - pad / 2, top + tabHeight - 3, (int)(12 * scale), RGB(27, 53, 60));
-            menu_fill(dc, pad / 2, top + tabHeight / 3, pad / 2 + (int)(3 * scale), top + tabHeight * 2 / 3, RGB(112, 228, 200));
+            menu_round(dc, pad / 2, top + 2, layout->rail - pad / 2 - 2, top + tabHeight - 2, (int)(10 * scale), RGB(19, 46, 52));
+            menu_round(dc, pad / 2 + (int)(2 * scale), top + (int)(6 * scale), pad / 2 + (int)(5 * scale),
+                       top + tabHeight - (int)(6 * scale), (int)(4 * scale), RGB(45, 212, 191));
+        } else if (hovered) {
+            menu_round(dc, pad / 2, top + 2, layout->rail - pad / 2 - 2, top + tabHeight - 2, (int)(10 * scale), RGB(22, 31, 46));
         }
-        menu_text(dc, g_menuTabs[tab].label, pad + (int)(4 * scale), top, layout->rail - pad / 2, top + tabHeight,
-                  g_fSmall, active ? RGB(175, 248, 226) : RGB(140, 162, 184), DT_LEFT);
+        int isRT = !wcscmp(g_menuTabs[tab].label, L"Ray Tracing") || !wcscmp(g_menuTabs[tab].label, L"NVIDIA DLSS");
+        COLORREF tabCol = active ? RGB(153, 246, 228) : hovered ? RGB(226, 232, 240) : isRT ? RGB(165, 215, 232) : RGB(136, 154, 178);
+        menu_text(dc, g_menuTabs[tab].label, pad + (int)(6 * scale), top, layout->rail - pad / 2, top + tabHeight,
+                  active ? g_fBold : g_fSmall, tabCol, DT_LEFT);
     }
+
+    // Search bar & section heading
     int contentLeft = layout->rail + pad, contentRight = width - pad;
-    int searchTop = layout->title + (int)(12 * scale), searchBottom = searchTop + (int)(32 * scale);
+    int searchTop = layout->title + (int)(10 * scale), searchBottom = searchTop + (int)(32 * scale);
     menu_round(dc, contentLeft, searchTop, contentRight, searchBottom, (int)(14 * scale),
-               g_menuSearchFocus ? RGB(31, 60, 68) : RGB(23, 34, 47));
+               g_menuSearchFocus ? RGB(20, 38, 48) : RGB(18, 26, 38));
+#ifndef _WIN32
+    menu_stroke_round(dc, contentLeft, searchTop, contentRight, searchBottom, (int)(14 * scale),
+                      g_menuSearchFocus ? RGB(45, 212, 191) : RGB(34, 46, 66), 1.0);
+#endif
     wchar_t query[96];
-    _snwprintf(query, 96, L"%ls%ls%ls", g_menuPresetNaming ? L"Name: " : L"",
-              *g_menuSearch ? g_menuSearch : g_menuPresetNaming ? L"Type preset name..." : L"Search settings...",
+    _snwprintf(query, 96, L"%ls%ls%ls", g_menuPresetNaming ? L"Preset name: " : L"",
+              *g_menuSearch ? g_menuSearch : g_menuPresetNaming ? L"Type name and press Enter..." : L"Search any setting...",
               g_menuSearchFocus ? L" |" : L"");
     query[95] = 0;
     menu_text(dc, query, contentLeft + pad, searchTop, contentRight - pad, searchBottom, g_fSmall,
-              *g_menuSearch ? RGB(232, 243, 248) : RGB(124, 151, 177), DT_LEFT);
-    int headingTop = searchBottom + (int)(6 * scale);
-    menu_text(dc, *g_menuSearch ? L"Search results" : g_menuTabs[g_menuTab].label, contentLeft + pad / 2, headingTop,
-              contentRight - (int)(65 * scale), layout->contentTop - (int)(4 * scale), g_fBold, RGB(220, 236, 247), DT_LEFT);
-    wchar_t count[32];
+              *g_menuSearch ? RGB(241, 245, 249) : RGB(100, 116, 139), DT_LEFT);
+
+    int headingTop = searchBottom + (int)(8 * scale);
+    menu_text(dc, *g_menuSearch ? L"Search results" : g_menuTabs[g_menuTab].label, contentLeft + (int)(4 * scale), headingTop,
+              contentRight - (int)(80 * scale), layout->contentTop - (int)(4 * scale), g_fBold, RGB(226, 232, 240), DT_LEFT);
+    wchar_t countBuf[32];
     int shownCount = g_menuVisibleCount;
     if (!wcscmp(g_menuTabs[g_menuTab].label, L"Profiles")) {
         shownCount = 0;
         for (int index = 0; index < g_menuVisibleCount; index++)
             if (g_mo[g_menuVisible[index]].kind == MO_PROFILE) shownCount++;
     }
-    _snwprintf(count, 32, L"%d", shownCount);
-    menu_text(dc, count, contentRight - (int)(65 * scale), headingTop, contentRight - pad / 2,
-              layout->contentTop - (int)(4 * scale), g_fSmall, RGB(123, 150, 176), DT_RIGHT);
+    _snwprintf(countBuf, 32, L"%d items", shownCount);
+    menu_text(dc, countBuf, contentRight - (int)(80 * scale), headingTop, contentRight - (int)(4 * scale),
+              layout->contentTop - (int)(4 * scale), g_fSmall, RGB(100, 116, 139), DT_RIGHT);
+
+    // Rows
     for (int row = 0; row < layout->rows && g_moTop + row < g_menuVisibleCount; row++) {
         int optionIndex = g_menuVisible[g_moTop + row];
         MenuOpt *option = &g_mo[optionIndex];
         int top = layout->contentTop + row * layout->row;
         int active = optionIndex == g_moSel;
+        int hovered = optionIndex == g_menuHoverRow;
         if (perfTab && option->kind == MO_INFO) {
             wchar_t reading[160];
             perf_text(option->define, reading, 160);
             int split = contentLeft + (int)(138 * scale);
-            if (row % 2 == 0) menu_fill(dc, contentLeft, top, contentRight, top + layout->row, RGB(20, 30, 42));
-            menu_text(dc, option->label, contentLeft + pad, top, split, top + layout->row, g_fSmall, RGB(160, 189, 206), DT_LEFT);
-            menu_text(dc, reading, split, top, contentRight - pad, top + layout->row, g_fSmall, RGB(158, 243, 221), DT_RIGHT);
+            menu_round(dc, contentLeft, top + 1, contentRight, top + layout->row - 2, (int)(8 * scale),
+                       hovered ? RGB(22, 33, 48) : (row % 2 == 0 ? RGB(17, 24, 36) : RGB(13, 19, 29)));
+            menu_text(dc, option->label, contentLeft + pad, top, split, top + layout->row, g_fSmall, RGB(148, 163, 184), DT_LEFT);
+            menu_text(dc, reading, split, top, contentRight - pad, top + layout->row, g_fSmall, RGB(94, 234, 212), DT_RIGHT);
             continue;
         }
         if (option->kind == MO_ACTION && !strncmp(option->define, "!PROFILE_", 9)) {
@@ -4317,161 +4515,193 @@ static void menu_render(int screenWidth, int screenHeight)
             else display_value(option, actionLabel, 96);
             actionLabel[95] = 0;
             int confirming = !strcmp(option->define, "!PROFILE_DELETE") && menu_profile_delete_armed();
-            menu_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 4, (int)(8 * scale), confirming ? RGB(126, 52, 44) : RGB(83, 69, 39));
-            if (active) menu_fill(dc, contentLeft + (int)(4 * scale), top + (int)(8 * scale), contentLeft + (int)(6 * scale),
-                                  top + layout->row - (int)(10 * scale), RGB(139, 235, 206));
+            menu_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
+                       confirming ? RGB(127, 29, 29) : hovered ? RGB(30, 58, 72) : RGB(22, 38, 52));
+#ifndef _WIN32
+            menu_stroke_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
+                              confirming ? RGB(248, 113, 113) : RGB(56, 189, 248), 1.0);
+#endif
             menu_text(dc, actionLabel, contentLeft + pad, top,
-                      contentRight - pad, top + layout->row, g_fSmall, RGB(246, 209, 105), DT_CENTER);
+                      contentRight - pad, top + layout->row, g_fSmall, confirming ? RGB(254, 202, 202) : RGB(186, 230, 253), DT_CENTER);
             continue;
         }
         if (option->kind == MO_SECTION) {
-            menu_text(dc, option->label, contentLeft + pad, top, contentRight - pad, top + layout->row,
-                      g_fBold, RGB(153, 202, 201), DT_LEFT);
+            menu_text(dc, option->label, contentLeft + (int)(4 * scale), top + (int)(4 * scale), contentRight - pad, top + layout->row,
+                      g_fBold, RGB(94, 234, 212), DT_LEFT);
             continue;
         }
         if (option->kind == MO_PROFILE) {
             int chosen = (int)option->value == g_menuProfileChoice;
-            menu_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 4, (int)(8 * scale),
-                       chosen ? RGB(30, 70, 62) : active ? RGB(29, 47, 61) : RGB(20, 30, 42));
-            if (active) menu_fill(dc, contentLeft + (int)(4 * scale), top + (int)(8 * scale), contentLeft + (int)(6 * scale),
-                                  top + layout->row - (int)(10 * scale), RGB(139, 235, 206));
-            int indicator = (int)(12 * scale);
+            menu_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
+                       chosen ? RGB(19, 54, 52) : hovered ? RGB(24, 35, 50) : active ? RGB(21, 32, 46) : RGB(16, 23, 34));
+#ifndef _WIN32
+            if (chosen || active || hovered)
+                menu_stroke_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
+                                  chosen ? RGB(45, 212, 191) : RGB(51, 65, 85), 1.0);
+#endif
+            int indicator = (int)(10 * scale);
             int indicatorLeft = contentLeft + pad, indicatorTop = top + (layout->row - indicator) / 2;
             menu_round(dc, indicatorLeft, indicatorTop, indicatorLeft + indicator, indicatorTop + indicator, indicator,
-                       chosen ? RGB(139, 235, 206) : RGB(65, 84, 99));
+                       chosen ? RGB(45, 212, 191) : RGB(51, 65, 85));
             wchar_t profileLabel[96];
             _snwprintf(profileLabel, 96, L"%ls%ls", *g_menuSearch && option->value >= 0 && option->value < 12 ? option->value < 6 ? L"RTX " : L"Non-RTX " : L"", option->label);
             profileLabel[95] = 0;
-            menu_text(dc, profileLabel, indicatorLeft + indicator + pad, top, contentRight - (int)(74 * scale), top + layout->row,
-                      g_fText, chosen ? RGB(206, 252, 232) : RGB(220, 232, 244), DT_LEFT);
-            menu_text(dc, chosen ? L"Active" : L"Apply", contentRight - (int)(74 * scale), top, contentRight - pad, top + layout->row,
-                      g_fSmall, chosen ? RGB(139, 235, 206) : RGB(246, 209, 105), DT_RIGHT);
+            menu_text(dc, profileLabel, indicatorLeft + indicator + pad, top, contentRight - (int)(120 * scale), top + layout->row,
+                      g_fText, chosen ? RGB(204, 251, 241) : RGB(226, 232, 240), DT_LEFT);
+            const wchar_t *stateStr = chosen ? (g_menuProfileModified ? L"Active (edited)" : L"Active") : L"Apply";
+            menu_text(dc, stateStr, contentRight - (int)(120 * scale), top, contentRight - pad, top + layout->row,
+                      g_fSmall, chosen ? RGB(94, 234, 212) : RGB(251, 191, 36), DT_RIGHT);
             continue;
         }
         int modified = option->present && MENU_SELECTABLE(option) && option->kind != MO_ACTION && fabs(option->value - option->def) > 1e-9;
-        menu_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 4, (int)(12 * scale),
-                   active ? RGB(29, 47, 61) : RGB(20, 30, 42));
-        if (active) menu_fill(dc, contentLeft + (int)(4 * scale), top + (int)(12 * scale), contentLeft + (int)(6 * scale),
-                              top + layout->row - (int)(14 * scale), RGB(92, 191, 176));
+        menu_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
+                   active ? RGB(22, 36, 52) : hovered ? RGB(20, 30, 44) : RGB(16, 22, 33));
+#ifndef _WIN32
+        if (active || hovered)
+            menu_stroke_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
+                              active ? RGB(45, 212, 191) : RGB(51, 65, 85), 1.0);
+#endif
+        if (active) menu_round(dc, contentLeft + (int)(3 * scale), top + (int)(10 * scale), contentLeft + (int)(6 * scale),
+                               top + layout->row - (int)(11 * scale), (int)(4 * scale), RGB(45, 212, 191));
         int labelRight = contentRight - pad;
-        if (option->kind == MO_BOOL || option->kind == MO_PACK || option->kind == MO_RANGE) labelRight -= (int)(65 * scale);
-        menu_text(dc, option->label, contentLeft + pad, top + (int)(4 * scale), labelRight, top + layout->row / 2,
-                  g_fText, option->present ? RGB(220, 232, 244) : RGB(112, 132, 150), DT_LEFT);
+        if (option->kind == MO_BOOL || option->kind == MO_PACK || option->kind == MO_RANGE) labelRight -= (int)(74 * scale);
+        menu_text(dc, option->label, contentLeft + pad + (int)(2 * scale), top + (int)(2 * scale), labelRight, top + layout->row / 2,
+                  g_fText, option->present ? RGB(226, 232, 240) : RGB(100, 116, 139), DT_LEFT);
         wchar_t value[64];
         display_value(option, value, 64);
-        COLORREF valueColor = modified ? RGB(156, 229, 211) : RGB(246, 209, 105);
+        COLORREF valueColor = modified ? RGB(94, 234, 212) : RGB(251, 191, 36);
         if (option->kind == MO_ACTION || option->kind == MO_KEY) {
             int buttonLeft = contentLeft + pad, buttonRight = contentRight - pad;
-            int buttonTop = top + layout->row / 2, buttonBottom = top + layout->row - (int)(8 * scale);
+            int buttonTop = top + layout->row / 2, buttonBottom = top + layout->row - (int)(6 * scale);
             int confirming = !strcmp(option->define, "!PROFILE_DELETE") ? menu_profile_delete_armed()
                            : !strcmp(option->define, "!RESET_ALL") && now_sec() < g_menuResetUntil;
             menu_round(dc, buttonLeft, buttonTop, buttonRight, buttonBottom, (int)(8 * scale),
-                       confirming ? RGB(126, 52, 44) : RGB(83, 69, 39));
+                       confirming ? RGB(127, 29, 29) : RGB(28, 42, 60));
             menu_text(dc, value, buttonLeft, buttonTop, buttonRight, buttonBottom, g_fSmall, valueColor, DT_CENTER);
         } else if (option->present && (option->kind == MO_BOOL || option->kind == MO_PACK)) {
-            int toggleWidth = (int)(58 * scale), toggleHeight = (int)(24 * scale);
+            int toggleWidth = (int)(46 * scale), toggleHeight = (int)(22 * scale);
             int toggleLeft = contentRight - pad - toggleWidth, toggleTop = top + (layout->row - toggleHeight) / 2;
             int enabled = option->value > 0.5;
             menu_round(dc, toggleLeft, toggleTop, contentRight - pad, toggleTop + toggleHeight, toggleHeight,
-                       enabled ? (modified ? RGB(41, 123, 105) : RGB(117, 92, 37)) : RGB(44, 58, 73));
+                       enabled ? RGB(20, 128, 114) : RGB(38, 49, 66));
             int knob = toggleHeight - (int)(6 * scale);
             int knobLeft = enabled ? contentRight - pad - knob - (int)(3 * scale) : toggleLeft + (int)(3 * scale);
             menu_round(dc, knobLeft, toggleTop + (int)(3 * scale), knobLeft + knob, toggleTop + (int)(3 * scale) + knob, knob,
-                       modified ? RGB(226, 242, 242) : RGB(246, 209, 105));
-            menu_text(dc, enabled ? L"ON" : L"OFF", contentLeft + pad, top + layout->row / 2,
-                      toggleLeft - pad, top + layout->row - (int)(6 * scale), g_fSmall, valueColor, DT_LEFT);
+                       enabled ? RGB(240, 253, 250) : RGB(148, 163, 184));
+            menu_text(dc, enabled ? L"ON" : L"OFF", contentLeft + pad + (int)(2 * scale), top + layout->row / 2 - (int)(1 * scale),
+                      toggleLeft - pad, top + layout->row - (int)(4 * scale), g_fSmall, enabled ? RGB(94, 234, 212) : RGB(100, 116, 139), DT_LEFT);
         } else if (option->present && option->kind == MO_RANGE) {
             int trackLeft = layout->controlX + layout->row / 2, trackRight = width - pad - layout->row / 2;
-            int trackY = top + layout->row * 3 / 4;
+            int trackY = top + layout->row * 3 / 4 - (int)(1 * scale);
             double fraction = option->max > option->min ? (option->value - option->min) / (option->max - option->min) : 0.0;
             if (fraction < 0.0) fraction = 0.0;
             if (fraction > 1.0) fraction = 1.0;
             int handle = trackLeft + (int)(fraction * (trackRight - trackLeft));
-            menu_fill(dc, trackLeft, trackY - 1, trackRight, trackY + 2, RGB(48, 65, 82));
-            menu_fill(dc, trackLeft, trackY - 1, handle, trackY + 2, RGB(81, 184, 170));
+            menu_round(dc, trackLeft, trackY - (int)(2 * scale), trackRight, trackY + (int)(2 * scale), (int)(4 * scale), RGB(38, 52, 70));
+            if (handle > trackLeft)
+                menu_round(dc, trackLeft, trackY - (int)(2 * scale), handle, trackY + (int)(2 * scale), (int)(4 * scale), RGB(45, 212, 191));
             double defaultFraction = option->max > option->min ? (option->def - option->min) / (option->max - option->min) : 0.0;
             if (defaultFraction < 0.0) defaultFraction = 0.0;
             if (defaultFraction > 1.0) defaultFraction = 1.0;
             int defaultMarker = trackLeft + (int)(defaultFraction * (trackRight - trackLeft));
-            menu_fill(dc, defaultMarker - 1, trackY - (int)(5 * scale), defaultMarker + 1, trackY + (int)(5 * scale), RGB(246, 209, 105));
-            int radius = (int)(4 * scale);
-            menu_round(dc, handle - radius, trackY - radius, handle + radius, trackY + radius, radius * 2, valueColor);
-            menu_text(dc, L"\x2212", layout->controlX, top + layout->row / 2, trackLeft, top + layout->row - 4, g_fText, RGB(150, 174, 193), DT_CENTER);
-            menu_text(dc, L"+", trackRight, top + layout->row / 2, contentRight, top + layout->row - 4, g_fText, RGB(150, 174, 193), DT_CENTER);
-            menu_text(dc, value, labelRight, top + 4, contentRight - pad, top + layout->row / 2, g_fSmall, valueColor, DT_RIGHT);
+            menu_fill(dc, defaultMarker - 1, trackY - (int)(5 * scale), defaultMarker + 1, trackY + (int)(5 * scale), RGB(251, 191, 36));
+            int radius = (int)(5 * scale);
+            menu_round(dc, handle - radius, trackY - radius, handle + radius, trackY + radius, radius * 2, RGB(241, 245, 249));
+            menu_text(dc, L"\x2212", layout->controlX, top + layout->row / 2 - 2, trackLeft, top + layout->row - 3, g_fText, RGB(148, 163, 184), DT_CENTER);
+            menu_text(dc, L"+", trackRight, top + layout->row / 2 - 2, contentRight, top + layout->row - 3, g_fText, RGB(148, 163, 184), DT_CENTER);
+            menu_text(dc, value, labelRight, top + (int)(2 * scale), contentRight - pad, top + layout->row / 2, g_fSmall, valueColor, DT_RIGHT);
         } else {
-            int lowerTop = top + layout->row / 2, lowerBottom = top + layout->row - (int)(5 * scale);
+            int lowerTop = top + layout->row / 2 - (int)(1 * scale), lowerBottom = top + layout->row - (int)(4 * scale);
             if (option->kind == MO_ENUM) {
-                menu_text(dc, L"\x2039", layout->controlX, lowerTop, layout->controlX + layout->row / 2, lowerBottom, g_fText, RGB(134, 165, 191), DT_CENTER);
-                menu_text(dc, L"\x203A", contentRight - layout->row / 2, lowerTop, contentRight, lowerBottom, g_fText, RGB(134, 165, 191), DT_CENTER);
+                menu_text(dc, L"\x2039", layout->controlX, lowerTop, layout->controlX + layout->row / 2, lowerBottom, g_fText, RGB(148, 163, 184), DT_CENTER);
+                menu_text(dc, L"\x203A", contentRight - layout->row / 2, lowerTop, contentRight, lowerBottom, g_fText, RGB(148, 163, 184), DT_CENTER);
             }
             menu_text(dc, value, layout->controlX + layout->row / 2, lowerTop, contentRight - layout->row / 2, lowerBottom,
                       g_fSmall, valueColor, option->kind == MO_ENUM ? DT_CENTER : DT_LEFT);
         }
     }
     if (!g_menuVisibleCount) menu_text(dc, L"No matching settings", contentLeft + pad, layout->contentTop,
-                                      contentRight, layout->contentTop + layout->row, g_fText, RGB(142, 168, 190), DT_LEFT);
+                                      contentRight, layout->contentTop + layout->row, g_fText, RGB(148, 163, 184), DT_LEFT);
     if (g_menuVisibleCount > layout->rows) {
         int area = layout->rows * layout->row, thumbHeight = area * layout->rows / g_menuVisibleCount;
+        if (thumbHeight < (int)(24 * scale)) thumbHeight = (int)(24 * scale);
         int thumbTop = layout->contentTop + (maximum ? g_moTop * (area - thumbHeight) / maximum : 0);
-        menu_fill(dc, width - pad / 3, thumbTop, width - pad / 3 + 2, thumbTop + thumbHeight, RGB(87, 153, 157));
+        menu_round(dc, width - (int)(6 * scale), thumbTop, width - (int)(3 * scale), thumbTop + thumbHeight, (int)(3 * scale), RGB(56, 189, 248));
     }
+
+    // OptiFine-style Hover / Selection Inspector Footer
     int footerTop = height - layout->footer;
-    menu_fill(dc, pad, footerTop, width - pad, footerTop + 1, RGB(37, 57, 73));
-#ifdef _WIN32
-    const wchar_t *mouseHelp = L"Hold ALT: mouse   |   Arrows: edit   |   PgUp / PgDn: tabs";
-#else
-    const wchar_t *mouseHelp = L"Hold CTRL: mouse   |   Arrows: edit   |   PgUp / PgDn: tabs";
+    menu_fill(dc, 0, footerTop, width, height, RGB(14, 20, 30));
+    menu_fill(dc, 0, footerTop, width, footerTop + 1, RGB(30, 41, 59));
+
+    int inspectIdx = (g_menuHoverRow >= 0 && g_menuHoverRow < g_nMo) ? g_menuHoverRow : g_moSel;
+    if (inspectIdx >= 0 && inspectIdx < g_nMo) {
+        MenuOpt *option = &g_mo[inspectIdx];
+        int cardLeft = pad, cardRight = width - pad;
+        int cardTop = footerTop + (int)(8 * scale), cardBottom = layout->footerButtonTop - (int)(8 * scale);
+        menu_round(dc, cardLeft, cardTop, cardRight, cardBottom, (int)(10 * scale), RGB(19, 27, 40));
+#ifndef _WIN32
+        menu_stroke_round(dc, cardLeft, cardTop, cardRight, cardBottom, (int)(10 * scale), RGB(34, 48, 68), 1.0);
 #endif
-    menu_text(dc, mouseHelp, pad, footerTop + 3,
-              width - pad, footerTop + (int)(25 * scale), g_fSmall, RGB(130, 161, 185), DT_LEFT);
-    if (g_moSel >= 0) {
-        MenuOpt *option = &g_mo[g_moSel];
-        wchar_t help[256];
-        if (option->help[0]) _snwprintf(help, 256, L"%ls", option->help);
-        else _snwprintf(help, 256, L"%hs", option->define);
-        help[255] = 0;
+        const wchar_t *impactLabel = L"";
+        COLORREF impactBg = RGB(24, 34, 48), impactFg = RGB(148, 163, 184);
+        menu_perf_impact(option->define, &impactLabel, &impactBg, &impactFg);
+
+        int titleRight = cardRight - (int)(168 * scale);
+        menu_text(dc, option->label, cardLeft + pad, cardTop + (int)(4 * scale), titleRight, cardTop + (int)(26 * scale),
+                  g_fBold, RGB(241, 245, 249), DT_LEFT);
+        if (impactLabel[0]) {
+            int pillLeft = cardRight - (int)(164 * scale), pillRight = cardRight - (int)(8 * scale);
+            int pillTop = cardTop + (int)(5 * scale), pillBottom = cardTop + (int)(25 * scale);
+            menu_round(dc, pillLeft, pillTop, pillRight, pillBottom, (int)(14 * scale), impactBg);
+            menu_text(dc, impactLabel, pillLeft, pillTop, pillRight, pillBottom, g_fSmall, impactFg, DT_CENTER);
+        }
+        wchar_t help[320];
+        if (option->help[0]) _snwprintf(help, 320, L"%ls", option->help);
+        else _snwprintf(help, 320, L"Controls %ls (%hs).", option->label, option->define);
+        help[319] = 0;
 #ifdef _WIN32
-        RECT helpRect = {pad, footerTop + (int)(30 * scale), width - pad, footerTop + (int)(69 * scale)};
+        RECT helpRect = {cardLeft + pad, cardTop + (int)(28 * scale), cardRight - pad, cardBottom - (int)(4 * scale)};
         SelectObject(dc, g_fSmall);
-        SetTextColor(dc, RGB(160, 181, 199));
+        SetTextColor(dc, RGB(168, 184, 204));
         DrawTextW(dc, help, -1, &helpRect, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
 #else
-        menu_text(dc, help, pad, footerTop + (int)(30 * scale), width - pad,
-                  footerTop + (int)(69 * scale), g_fSmall, RGB(160, 181, 199), DT_LEFT);
+        menu_text_wrap(dc, help, cardLeft + pad, cardTop + (int)(28 * scale), cardRight - pad,
+                       cardBottom - (int)(4 * scale), g_fSmall, RGB(176, 192, 212), (int)(18 * scale));
 #endif
     }
-    wchar_t defaultText[96] = L"Auto-save enabled";
-    if (g_moSel >= 0 && g_mo[g_moSel].kind == MO_PROFILE) {
-        _snwprintf(defaultText, 96, L"Click or press Right to apply");
-    } else if (g_moSel >= 0 && MENU_SELECTABLE(&g_mo[g_moSel]) && g_mo[g_moSel].kind != MO_ACTION) {
-        MenuOpt defaultOption = g_mo[g_moSel];
+
+    wchar_t defaultText[128];
+    if (inspectIdx >= 0 && inspectIdx < g_nMo && g_mo[inspectIdx].kind == MO_PROFILE) {
+        _snwprintf(defaultText, 128, L"Click or press Right to apply  \x00B7  Frame Gen & Overlay kept");
+    } else if (inspectIdx >= 0 && inspectIdx < g_nMo && MENU_SELECTABLE(&g_mo[inspectIdx]) && g_mo[inspectIdx].kind != MO_ACTION) {
+        MenuOpt defaultOption = g_mo[inspectIdx];
         defaultOption.value = defaultOption.def;
         wchar_t defaultValue[64];
         display_value(&defaultOption, defaultValue, 64);
-        _snwprintf(defaultText, 96, L"Default: %ls", defaultValue);
-        defaultText[95] = 0;
+        _snwprintf(defaultText, 128, L"Default: %ls  \x00B7  Arrows: edit  \x00B7  PgUp/PgDn: tabs", defaultValue);
+    } else {
+        _snwprintf(defaultText, 128, L"Hold CTRL: hover & click  \x00B7  Arrows: edit  \x00B7  PgUp/PgDn: tabs");
     }
-    menu_text(dc, defaultText, pad, height - (int)(30 * scale),
-              width - layout->row * 3, height - 4, g_fSmall, RGB(246, 209, 105), DT_LEFT);
-    menu_round(dc, width - layout->row * 3, layout->footerButtonTop, width - pad, layout->footerButtonBottom, (int)(12 * scale), RGB(30, 47, 62));
-    menu_text(dc, g_moSel >= 0 && g_mo[g_moSel].kind == MO_PROFILE ? L"Apply profile"
-              : g_moSel >= 0 && g_mo[g_moSel].kind == MO_ACTION ? L"Run action" : L"Reset selected", width - layout->row * 3, layout->footerButtonTop, width - pad, layout->footerButtonBottom,
-              g_fSmall, RGB(164, 199, 218), DT_CENTER);
-    int pointerX = (int)g_menuPointerX - layout->x, pointerY = (int)g_menuPointerY - layout->y;
-#ifdef _WIN32
-    POINT pointer[3] = {{pointerX, pointerY}, {pointerX + (int)(5 * scale), pointerY + (int)(18 * scale)},
-                        {pointerX + (int)(12 * scale), pointerY + (int)(12 * scale)}};
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(WHITE_BRUSH));
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(BLACK_PEN));
-    if (g_menuMouseMode && !g_menuSDLReady) Polygon(dc, pointer, 3);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    GdiFlush();
-#else
-    cairo_surface_flush(g_ovBmp);
+    defaultText[127] = 0;
+    int btnLeft = width - (int)(150 * scale), btnRight = width - pad;
+    menu_text(dc, defaultText, pad, layout->footerButtonTop, btnLeft - pad, layout->footerButtonBottom,
+              g_fSmall, RGB(148, 163, 184), DT_LEFT);
+    menu_round(dc, btnLeft, layout->footerButtonTop, btnRight, layout->footerButtonBottom, (int)(10 * scale), RGB(26, 40, 56));
+#ifndef _WIN32
+    menu_stroke_round(dc, btnLeft, layout->footerButtonTop, btnRight, layout->footerButtonBottom, (int)(10 * scale), RGB(51, 65, 85), 1.0);
 #endif
-    menu_surface_alpha(248, (int)(24 * scale));
+    menu_text(dc, g_moSel >= 0 && g_mo[g_moSel].kind == MO_PROFILE ? L"Apply profile"
+              : g_moSel >= 0 && g_mo[g_moSel].kind == MO_ACTION ? L"Run action" : L"Reset selected",
+              btnLeft, layout->footerButtonTop, btnRight, layout->footerButtonBottom,
+              g_fSmall, RGB(203, 213, 225), DT_CENTER);
+#ifndef _WIN32
+    menu_stroke_round(dc, 0, 0, width, height, (int)(20 * scale), RGB(36, 49, 68), 1.5);
+    cairo_surface_flush(g_ovBmp);
+#else
+    GdiFlush();
+#endif
+    menu_surface_alpha(244, (int)(20 * scale));
 }
 
 // ---- Overlay draw (GL) ----
@@ -4716,37 +4946,115 @@ static void menu_draw(int sw, int sh)
 static int g_ovContent;          // what the overlay surface holds: 0 nothing, 1 menu, 2 performance overlay
 static LONG g_ovPerfVersion = -1;
 
+static COLORREF hud_load_color(double pct)
+{
+    if (pct >= 90.0) return RGB(251, 113, 133);
+    if (pct >= 72.0) return RGB(251, 191, 36);
+    return RGB(52, 211, 153);
+}
+
 static void hud_render(int screenWidth, int screenHeight)
 {
-    static const char *rows[] = {"!PERF_FPS", "!PERF_LOWS", "!PERF_FRAMETIME", "!PERF_GPU", "!PERF_VRAM",
-                                 "!PERF_CPU", "!PERF_RAM", "!PERF_RENDER", "!PERF_LIMIT"};
-    static const wchar_t *labels[] = {L"FPS", L"1% / 0.1% low", L"Frame time", L"GPU", L"VRAM",
-                                      L"CPU", L"RAM", L"Render", L"Limited by"};
     double scale = screenHeight / 1080.0;
     if (scale < 0.85) scale = 0.85;
     if (scale > 2.0) scale = 2.0;
-    int count = g_setPerfOverlay >= 2 ? 9 : 2;
-    int pad = (int)(10 * scale), line = (int)(22 * scale), labelWidth = (int)(105 * scale);
-    int width = (int)((g_setPerfOverlay >= 2 ? 500 : 290) * scale), height = pad * 2 + line * count;
+    int detailed = g_setPerfOverlay >= 2;
+    int pad = (int)(12 * scale), line = (int)(20 * scale);
+    int width = (int)((detailed ? 360 : 230) * scale);
+    int headerH = (int)(44 * scale);
+    int height = pad * 2 + headerH + (detailed ? (int)(10 * scale) + line * 6 : 0);
     if (width > screenWidth - pad * 2) width = screenWidth - pad * 2;
     if (width <= 0 || height <= 0 || height > screenHeight) return;
     MenuDC dc = menu_surface(width, height, scale);
     if (!dc) return;
-    menu_fill(dc, 0, 0, width, height, RGB(13, 20, 29));
-    for (int row = 0; row < count; row++) {
-        int top = pad + row * line;
-        wchar_t value[160];
-        perf_text(rows[row], value, 160);
-        menu_text(dc, labels[row], pad, top, pad + labelWidth, top + line, g_fSmall, RGB(129, 153, 174), DT_LEFT);
-        menu_text(dc, value, pad + labelWidth, top, width - pad, top + line, row == 0 ? g_fBold : g_fSmall,
-                  row == 0 ? RGB(158, 243, 221) : RGB(220, 236, 247), DT_LEFT);
+
+    menu_fill(dc, 0, 0, width, height, RGB(11, 15, 23));
+    menu_fill(dc, 0, 0, width, (int)(2 * scale), RGB(45, 212, 191));
+
+    // Top FPS headline + FG badge + frame time
+    int factor = perf_framegen_factor();
+    wchar_t fpsMain[64], subLine[96];
+    if (g_perf.frames < 2) {
+        _snwprintf(fpsMain, 64, L"-- FPS");
+        _snwprintf(subLine, 96, L"measuring...");
+    } else if (factor > 1) {
+        _snwprintf(fpsMain, 64, L"%.0f FPS  \x2192 ~%.0f", g_perf.fps, g_perf.fps * factor);
+        _snwprintf(subLine, 96, L"FG %dx  \x00B7  1%% %.0f  \x00B7  0.1%% %.0f  \x00B7  %.1f ms",
+                   factor, g_perf.low1, g_perf.low01, g_perf.frameMs);
+    } else {
+        _snwprintf(fpsMain, 64, L"%.0f FPS", g_perf.fps);
+        _snwprintf(subLine, 96, L"1%% %.0f  \x00B7  0.1%% %.0f  \x00B7  %.1f ms",
+                   g_perf.low1, g_perf.low01, g_perf.frameMs);
+    }
+    menu_text(dc, fpsMain, pad, pad, width - pad, pad + (int)(24 * scale), g_fBold, RGB(94, 234, 212), DT_LEFT);
+    menu_text(dc, subLine, pad, pad + (int)(24 * scale), width - pad, pad + headerH, g_fSmall, RGB(148, 163, 184), DT_LEFT);
+
+    if (detailed) {
+        int y = pad + headerH + (int)(4 * scale);
+        menu_fill(dc, pad, y, width - pad, y + 1, RGB(30, 41, 59));
+        y += (int)(6 * scale);
+        int labelW = (int)(56 * scale), barW = (int)(54 * scale);
+        // GPU row with load bar
+        wchar_t val[160];
+        menu_text(dc, L"GPU", pad, y, pad + labelW, y + line, g_fSmall, RGB(100, 116, 139), DT_LEFT);
+        if (g_perf.gpuSource == 1) {
+            int bx = pad + labelW, by = y + (int)(7 * scale), bh = (int)(6 * scale);
+            double f = fmin(1.0, fmax(0.0, g_perf.gpuUse / 100.0));
+            menu_round(dc, bx, by, bx + barW, by + bh, bh, RGB(28, 38, 54));
+            if (f > 0.01) menu_round(dc, bx, by, bx + (int)(barW * f), by + bh, bh, hud_load_color(g_perf.gpuUse));
+            _snwprintf(val, 160, L"%.0f%%  %.0f\x00B0" L"C  %.0fW", g_perf.gpuUse, g_perf.gpuTemp, g_perf.gpuPower);
+            menu_text(dc, val, bx + barW + (int)(8 * scale), y, width - pad, y + line, g_fSmall, RGB(226, 232, 240), DT_RIGHT);
+        } else {
+            perf_text("!PERF_GPU", val, 160);
+            menu_text(dc, val, pad + labelW, y, width - pad, y + line, g_fSmall, RGB(226, 232, 240), DT_RIGHT);
+        }
+        y += line;
+
+        // VRAM row
+        menu_text(dc, L"VRAM", pad, y, pad + labelW, y + line, g_fSmall, RGB(100, 116, 139), DT_LEFT);
+        perf_text("!PERF_VRAM", val, 160);
+        menu_text(dc, val, pad + labelW, y, width - pad, y + line, g_fSmall, RGB(203, 213, 225), DT_RIGHT);
+        y += line;
+
+        // CPU row with render-thread load bar
+        menu_text(dc, L"CPU", pad, y, pad + labelW, y + line, g_fSmall, RGB(100, 116, 139), DT_LEFT);
+        if (g_perf.cpuOk && g_perf.cpuRender >= 0.0) {
+            int bx = pad + labelW, by = y + (int)(7 * scale), bh = (int)(6 * scale);
+            double f = fmin(1.0, fmax(0.0, g_perf.cpuRender / 100.0));
+            menu_round(dc, bx, by, bx + barW, by + bh, bh, RGB(28, 38, 54));
+            if (f > 0.01) menu_round(dc, bx, by, bx + (int)(barW * f), by + bh, bh, hud_load_color(g_perf.cpuRender));
+            _snwprintf(val, 160, L"%.0f%% total  \x00B7  RT %.0f%%", g_perf.cpuSystem >= 0 ? g_perf.cpuSystem : g_perf.cpuGame, g_perf.cpuRender);
+            menu_text(dc, val, bx + barW + (int)(8 * scale), y, width - pad, y + line, g_fSmall, RGB(226, 232, 240), DT_RIGHT);
+        } else {
+            perf_text("!PERF_CPU", val, 160);
+            menu_text(dc, val, pad + labelW, y, width - pad, y + line, g_fSmall, RGB(226, 232, 240), DT_RIGHT);
+        }
+        y += line;
+
+        // RAM row
+        menu_text(dc, L"RAM", pad, y, pad + labelW, y + line, g_fSmall, RGB(100, 116, 139), DT_LEFT);
+        perf_text("!PERF_RAM", val, 160);
+        menu_text(dc, val, pad + labelW, y, width - pad, y + line, g_fSmall, RGB(203, 213, 225), DT_RIGHT);
+        y += line;
+
+        // Render resolution row
+        menu_text(dc, L"Render", pad, y, pad + labelW, y + line, g_fSmall, RGB(100, 116, 139), DT_LEFT);
+        perf_text("!PERF_RENDER", val, 160);
+        menu_text(dc, val, pad + labelW, y, width - pad, y + line, g_fSmall, RGB(165, 243, 252), DT_RIGHT);
+        y += line;
+
+        // Bottleneck row
+        menu_text(dc, L"Limit", pad, y, pad + labelW, y + line, g_fSmall, RGB(100, 116, 139), DT_LEFT);
+        perf_text("!PERF_LIMIT", val, 160);
+        menu_text(dc, val, pad + labelW, y, width - pad, y + line, g_fSmall, RGB(251, 191, 36), DT_RIGHT);
     }
 #ifdef _WIN32
     GdiFlush();
 #else
+    menu_stroke_round(dc, 0, 0, width, height, (int)(14 * scale), RGB(36, 49, 68), 1.2);
     cairo_surface_flush(g_ovBmp);
 #endif
-    menu_surface_alpha(210, (int)(16 * scale));
+    menu_surface_alpha(222, (int)(14 * scale));
     // Corner (AU_PERF_OVERLAY_POS), clear of the game's compass at the top and its hotbar hints at the bottom.
     int margin = (int)(12 * scale);
     g_menuLayout.x = (g_setPerfOverlayPos & 1) ? screenWidth - width - margin : margin;
