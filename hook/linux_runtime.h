@@ -185,9 +185,10 @@ static uint64_t mac_pack_stamp(void)
 
 static void linux_input(void *window)
 {
-    const int keys[] = {menu_hotkey_scan(g_menuHotkey), 82, 81, 80, 79, 41, 75, 78, 72};
-    static bool down[9];
-    static double next[9];
+    enum { KEYS = 11 }; // hotkey, Up, Down, Left, Right, Escape, PgUp, PgDn, Pause, Enter, Delete
+    const int keys[KEYS] = {menu_hotkey_scan(g_menuHotkey), 82, 81, 80, 79, 41, 75, 78, 72, 40, 76};
+    static bool down[KEYS];
+    static double next[KEYS];
     double t = now_sec();
 #ifdef __APPLE__
     static double pollAt;
@@ -236,43 +237,55 @@ static void linux_input(void *window)
             pressed[key] = scan > 0 && scan < count && state[scan];
         }
         menu_bind_poll(pressed, focus);
-        for (int index = 0; index < 9; index++) {
+        for (int index = 0; index < KEYS; index++) {
             int scan = index == 0 ? menu_hotkey_scan(g_menuHotkey) : keys[index];
             down[index] = focus && state && scan < count && state[scan];
         }
         return;
     }
-    if (focus && state && g_menuOpen && (g_menuPresetNaming || (g_menuMouseMode && g_menuSearchFocus))) {
-        static bool textDown[58];
-        bool shifted = count > 229 && (state[225] || state[229]);
-        for (int key = 4; key < 58 && key < count; key++) {
+    static bool textDown[101];
+    static double textNext;
+    if (focus && state && g_menuOpen && (g_menuPresetNaming || g_menuSearchFocus)) {
+        bool shifted = count > 229 && (state[225] || state[229]), control = count > 228 && (state[224] || state[228]);
+        for (int key = 4; key < 101 && key < count; key++) {
             bool pressed = state[key];
-            bool fire = pressed && !textDown[key];
+            bool repeat = pressed && textDown[key] && key == 42 && t >= textNext;
+            bool fire = (pressed && !textDown[key]) || repeat;
             textDown[key] = pressed;
-            if (!fire) continue;
-            if (key == 40) { if (g_menuPresetNaming) menu_profile_finish(); else g_menuSearchFocus = 0; break; }
-            if (key == 41) { menu_profile_cancel(); break; }
+            if (!fire || control) continue;
+            if (key == 42) textNext = t + (repeat ? 0.05 : 0.4);
+            if (key == 40 || key == 88) { if (g_menuPresetNaming) menu_profile_finish(); else g_menuSearchFocus = 0; g_menuDirty = 1; break; }
+            if (key == 41) {
+                if (g_menuPresetNaming) menu_profile_cancel();
+                else { g_menuSearch[0] = 0; g_menuSearchFocus = 0; g_moTop = 0; menu_rebuild_rows(); }
+                g_menuDirty = 1;
+                break;
+            }
             size_t length = wcslen(g_menuSearch);
-            if (key == 42 && length) g_menuSearch[length - 1] = 0;
-            else if (length < 63) {
-                wchar_t character = key >= 4 && key <= 29 ? (shifted ? L'A' : L'a') + key - 4
-                    : key >= 30 && key <= 38 ? L'1' + key - 30 : key == 39 ? L'0'
-                    : key == 44 ? L' ' : key == 45 ? (shifted ? L'_' : L'-') : 0;
-                if (character) { g_menuSearch[length] = character; g_menuSearch[length + 1] = 0; }
+            if (key == 42) { if (length) g_menuSearch[length - 1] = 0; else continue; }
+            else {
+                wchar_t character = linux_menu_character(key, shifted);
+                if (!character || length >= 63) continue;
+                g_menuSearch[length] = character;
+                g_menuSearch[length + 1] = 0;
             }
             g_moTop = 0;
             if (!g_menuPresetNaming) menu_rebuild_rows();
+            else ui_reveal();
             g_menuDirty = 1;
         }
+        // Keys still held when typing ends must not act on the menu.
+        for (int k = 0; k < KEYS; k++) down[k] = keys[k] < count && state[keys[k]];
         return;
     }
-    for (int k = 0; k < 9; k++) {
+    for (int key = 4; key < 101; key++) textDown[key] = state && key < count && state[key];
+    for (int k = 0; k < KEYS; k++) {
         bool d = focus && state && keys[k] < count && state[keys[k]] && !(compare && keys[k] == 66);
         bool repeat = d && down[k] && k >= 1 && k <= 4 && t >= next[k];
         bool fire = (d && !down[k]) || repeat;
         if (fire) next[k] = t + (repeat ? 0.06 : 0.35);
         down[k] = d;
-        if (!fire) continue;
+        if (!fire || (k > 8 && keys[k] == keys[0])) continue; // Enter or Delete may be the menu key
         if (k == 8) {
             g_toggleOff = !g_toggleOff;
             InterlockedExchange(&g_reloadRequested, 1);
@@ -280,18 +293,24 @@ static void linux_input(void *window)
             g_menuDirty = 1;
         } else if (k == 0) {
             g_menuOpen = !g_menuOpen;
-            if (g_menuOpen) { menu_load(); g_menuStatus[0] = 0; }
+            if (g_menuOpen) { g_menuSearch[0] = 0; g_menuSearchFocus = 0; menu_load(); ui_reveal(); g_menuStatus[0] = 0; }
             g_menuDirty = 1;
         } else if (g_menuOpen) {
             bool sliding = g_moSel >= 0 && g_mo[g_moSel].kind == MO_RANGE;
             switch (k) {
             case 1: menu_move(-1); break;
             case 2: menu_move(1); break;
-            case 3: if (!repeat || sliding) menu_change(-1, 0); break;
-            case 4: if (!repeat || sliding) menu_change(1, 0); break;
+            case 3: case 4: {
+                int step = k == 3 ? -1 : 1;
+                if (g_moSel >= 0 && g_mo[g_moSel].kind == MO_PROFILE) ui_move(step, 0);
+                else if (!repeat || sliding) menu_change(step, 0);
+                break;
+            }
             case 5: menu_profile_cancel(); g_menuOpen = 0; break;
-            case 6: if (g_menuTabCount) menu_activate_tab((g_menuTab + g_menuTabCount - 1) % g_menuTabCount); break;
-            case 7: if (g_menuTabCount) menu_activate_tab((g_menuTab + 1) % g_menuTabCount); break;
+            case 6: menu_section(-1); break;
+            case 7: menu_section(1); break;
+            case 9: if (!repeat) ui_activate(); break;
+            case 10: if (!repeat) menu_change(0, 1); break;
             }
         }
     }
@@ -332,7 +351,7 @@ __declspec(dllexport) bool SDL_GL_SwapWindow(void *window)
     if (horizonCompare && horizonSlot && g_temporalFrame == g_frame && linux_sdl_size && linux_sdl_size(window, &sw, &sh))
         hz_compare(0, g_frame, g_temporalScene, sw, sh, horizon_native(g_temporalScene), horizonFar);
 #endif
-    if ((g_menuOpen || g_setPerfOverlay > 0) && linux_sdl_size && linux_sdl_size(window, &sw, &sh) && sw > 0 && sh > 0 && ov_init())
+    if ((g_menuOpen || g_ovContent == 1 || g_setPerfOverlay > 0) && linux_sdl_size && linux_sdl_size(window, &sw, &sh) && sw > 0 && sh > 0 && ov_init())
         overlay_frame(sw, sh);
     int generated = framegen_swap();
     g_frame++; // as wglSwapBuffers does: temporal history and uHookFrame advance per presented frame

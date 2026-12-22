@@ -429,7 +429,7 @@ static void menu_profile_action(const char *name)
             g_menuPresetNaming = 1;
             g_menuSearchFocus = 1;
             g_menuSearch[0] = 0;
-            _snwprintf(g_menuStatus, 96, L"Type a name; Enter or Save name confirms");
+            _snwprintf(g_menuStatus, 96, L"Type a name, then press Enter");
             g_menuDirty = 1;
         }
     }

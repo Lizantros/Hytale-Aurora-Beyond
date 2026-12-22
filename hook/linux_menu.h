@@ -17,6 +17,9 @@ static float lm_scale_x = 1, lm_scale_y = 1, lm_saved_x, lm_saved_y, lm_global_x
 static uint32_t lm_buttons;
 static __thread int lm_polling;
 static __thread bool lm_empty_keys[512];
+static bool lm_held[512]; // pressed in the menu and not released since: hidden from the game
+static bool lm_any_held;
+static uint32_t (*lm_keycode)(int, uint16_t, bool);
 
 static void linux_menu_init(void)
 {
@@ -32,19 +35,37 @@ static void linux_menu_init(void)
     LM_LOAD(lm_cursor, "SDL_CursorVisible"); LM_LOAD(lm_show, "SDL_ShowCursor"); LM_LOAD(lm_hide, "SDL_HideCursor");
     LM_LOAD(lm_size, "SDL_GetWindowSize"); LM_LOAD(lm_pixels, "SDL_GetWindowSizeInPixels");
     LM_LOAD(lm_id, "SDL_GetWindowID"); LM_LOAD(lm_warp, "SDL_WarpMouseInWindow");
+    LM_LOAD(lm_keycode, "SDL_GetKeyFromScancode"); // optional: typing falls back to a US layout
 #undef LM_LOAD
     lm_ready = lm_poll && lm_peep && lm_keys && lm_focus && lm_mouse && lm_global && lm_relative
         && lm_set_relative && lm_get_relative && lm_set_grab && lm_get_grab && lm_cursor && lm_show
         && lm_hide && lm_size && lm_pixels && lm_id && lm_warp;
 }
 
+// The character a key types on the player's own keyboard layout.
+static wchar_t linux_menu_character(int key, bool shifted)
+{
+    static const char keypad[] = "/*-+\0" "1234567890.";
+    if (key >= 84 && key <= 99) return (wchar_t)keypad[key - 84];
+    if (lm_keycode) {
+        uint32_t code = lm_keycode(key, shifted ? 1 : 0, false);
+        return code >= 32 && code != 127 && code < 0x3000 ? (wchar_t)code : 0;
+    }
+    return key >= 4 && key <= 29 ? (shifted ? L'A' : L'a') + key - 4
+        : key >= 30 && key <= 38 ? L'1' + key - 30 : key == 39 ? L'0'
+        : key == 44 ? L' ' : key == 45 ? (shifted ? L'_' : L'-') : 0;
+}
+
+// The open menu has the mouse and keyboard; holding Ctrl hands both back to the game.
 static void linux_menu_sync(void)
 {
     if (!lm_ready) return;
     int count = 0;
     const bool *keys = lm_keys(&count);
-    bool capture = g_menuOpen && lm_window && lm_focus() == lm_window && keys
-        && (g_menuBinding || (count > 224 && keys[224]) || (count > 228 && keys[228]));
+    bool control = keys && count > 228 && (keys[224] || keys[228]);
+    bool focused = lm_window && lm_focus() == lm_window;
+    g_menuPeek = g_menuOpen && focused && control && !g_menuBinding;
+    bool capture = g_menuOpen && focused && keys && !g_menuPeek;
     if (lm_captured_window && (!capture || lm_captured_window != lm_window)) {
         void *window = lm_captured_window;
         lm_captured_window = NULL;
@@ -53,7 +74,10 @@ static void linux_menu_sync(void)
         lm_set_grab(window, lm_saved_grab);
         if (lm_saved_cursor) lm_show(); else lm_hide();
         g_menuDragging = -1;
-        g_menuSearchFocus = 0;
+        // The key that closed the menu is still down: the game must not see it as a new press.
+        lm_any_held = false;
+        for (int key = 0; key < 512; key++) lm_any_held |= lm_held[key] = keys && key < count && keys[key]
+            && (!g_menuOpen || key == 224 || key == 228);
         g_menuMouseMode = 0;
         g_menuDirty = 1;
         lm_wheel = 0;
@@ -80,8 +104,9 @@ static void linux_menu_sync(void)
     g_menuMouseMode = 1;
     g_menuDirty = 1;
     if (g_menuPointerX <= 0 || g_menuPointerY <= 0) {
-        g_menuPointerX = g_menuLayout.x + g_menuLayout.width / 2;
-        g_menuPointerY = g_menuLayout.y + g_menuLayout.title / 2;
+        if (!lm_size(lm_window, &w, &h)) w = h = 2;
+        g_menuPointerX = w * lm_scale_x * 0.3f;
+        g_menuPointerY = h * lm_scale_y * 0.45f;
     }
     lm_warp(lm_window, g_menuPointerX / lm_scale_x, g_menuPointerY / lm_scale_y);
     lm_show();
@@ -138,6 +163,11 @@ static bool linux_menu_filter(LinuxMenuEvent *event)
         linux_menu_sync(); // A click on Close must restore capture immediately.
         return false;
     }
+    if (event->type == 0x300) {
+        uint32_t scan = linux_menu_u32(event, 24);
+        if (g_menuPeek && (scan == 224 || scan == 228)) return false;
+        if (scan < 512 && lm_held[scan] && event->bytes[37]) return false; // auto-repeat
+    }
     // Releases still reach the game so keys held before editing cannot get stuck.
     if (capture && (event->type == 0x300 || event->type == 0x302 || event->type == 0x303)) return false;
     return true;
@@ -180,11 +210,19 @@ __declspec(dllexport) const bool *SDL_GetKeyboardState(int *count)
     if (count) *count = size;
     if (keys && size <= (int)sizeof lm_empty_keys) {
         int scan = menu_hotkey_scan(g_menuHotkey);
-        if (!lm_captured_window && (scan >= size || !keys[scan] || g_menuPresetNaming || g_menuSearchFocus)) return keys;
+        bool hotkey = scan < size && keys[scan] && !g_menuPresetNaming && !g_menuSearchFocus;
+        if (!lm_captured_window && !hotkey && !g_menuPeek && !lm_any_held) return keys;
         if (lm_captured_window) memset(lm_empty_keys, 0, sizeof lm_empty_keys);
         else {
             memcpy(lm_empty_keys, keys, size);
-            lm_empty_keys[scan] = false;
+            if (hotkey) lm_empty_keys[scan] = false;
+            if (g_menuPeek) lm_empty_keys[224] = lm_empty_keys[228] = false;
+            lm_any_held = false;
+            for (int key = 0; key < size; key++) {
+                lm_held[key] = lm_held[key] && keys[key];
+                lm_any_held |= lm_held[key];
+                if (lm_held[key]) lm_empty_keys[key] = false;
+            }
         }
         return lm_empty_keys;
     }

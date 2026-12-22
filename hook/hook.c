@@ -3359,7 +3359,7 @@ typedef struct {
     int tab;
     char define[48];
     wchar_t label[64];
-    wchar_t help[192];
+    wchar_t help[512];
     double min, max, step, def, value;
     int nEnum;
     double enumVal[24];
@@ -3382,8 +3382,11 @@ static int g_nMo, g_moSel = -1, g_moTop;
 static MenuTab g_menuTabs[MENU_TAB_MAX];
 static int g_menuTabCount, g_menuTab, g_menuVisible[MENU_MAX], g_menuVisibleCount;
 static wchar_t g_menuSearch[64];
-static int g_menuSearchFocus, g_menuDragging = -1, g_menuRawMouse;
+static int g_menuSearchFocus, g_menuDragging = -1;
+#ifdef _WIN32
+static int g_menuRawMouse, g_menuHoverRow = -1, g_menuHoverTab = -1;
 static double g_menuLastClick;
+#endif
 static double g_menuResetArmedAt, g_menuResetUntil;
 static float g_menuPointerX, g_menuPointerY;
 static MenuLayout g_menuLayout;
@@ -3391,7 +3394,6 @@ static volatile LONG g_menuOpen;
 static volatile LONG g_menuTAAWarningPending;
 static int g_menuMouseMode;
 static int g_menuPresetNaming, g_menuProfileChoice = -1;
-static int g_menuHoverRow = -1, g_menuHoverTab = -1;
 static void menu_profiles_load(MenuOpt *option);
 static void menu_profile_action(const char *name);
 static void menu_profile_finish(void);
@@ -3569,7 +3571,7 @@ static void menu_load(void)
 #endif
         m->tab = g_menuTabCount > 0 ? g_menuTabCount - 1 : 0;
         if (g_menuTabCount > 0) g_menuTabs[m->tab].count++;
-        if (nf >= 5) to_wide(m->help, 192, f[4]);
+        if (nf >= 5) to_wide(m->help, 512, f[4]);
         snprintf(m->define, sizeof(m->define), "%s", f[0]);
 #ifndef _WIN32
 #if !AU_HAS_FRAMEGEN
@@ -3896,6 +3898,7 @@ static void menu_reset_all(void)
 
 #include "profiles.h"
 
+#ifdef _WIN32   // linux_ui.h has its own navigation
 static void menu_move(int dir)
 {
     int selected = menu_visible_index(g_moSel);
@@ -3912,6 +3915,7 @@ static void menu_section(int dir)
     if (g_menuTabCount > 0)
         menu_activate_tab((g_menuTab + dir + g_menuTabCount) % g_menuTabCount);
 }
+#endif
 
 static void menu_change(int dir, int reset)
 {
@@ -3973,6 +3977,7 @@ static void menu_change(int dir, int reset)
     g_menuDirty = 1;
 }
 
+#ifdef _WIN32
 static void menu_scroll(int direction)
 {
     if (g_menuBinding) return;
@@ -4120,7 +4125,6 @@ static void menu_pointer(int clicked)
     }
 }
 
-#ifdef _WIN32
 static int menu_edit_mode(int foreground, SHORT altState)
 {
     return g_menuOpen && foreground && (g_menuBinding || (altState & 0x8000) != 0);
@@ -4358,7 +4362,7 @@ static DWORD WINAPI menu_input_thread(LPVOID argument)
 
 #endif // _WIN32 input
 
-// ---- Panel (GDI on Windows, Cairo on Linux, top-down BGRA pixels) ----
+// ---- Panel (GDI on Windows, Cairo in linux_ui.h elsewhere, top-down BGRA pixels) ----
 
 #ifdef _WIN32
 
@@ -4402,20 +4406,12 @@ static void menu_round(HDC dc, int left, int top, int right, int bottom, int rad
     DeleteObject(brush);
 }
 
-#else
-#include "linux_panel.h"
-#endif
 
 // The overlay surface at width x height UI pixels (its texture is twice that) with the menu fonts for
 // `scale`. Shared by the menu and the performance overlay. NULL when it cannot be created.
-#ifdef _WIN32
 typedef HDC MenuDC;
-#else
-typedef cairo_t *MenuDC;
-#endif
 static MenuDC menu_surface(int width, int height, double scale)
 {
-#ifdef _WIN32
     if (!g_ovDC) g_ovDC = CreateCompatibleDC(NULL);
     if (width != g_ovW || height != g_ovH || !g_ovBmp) {
         static HBITMAP baseBitmap;
@@ -4454,17 +4450,6 @@ static MenuDC menu_surface(int width, int height, double scale)
     }
     SetBkMode(g_ovDC, TRANSPARENT);
     return g_ovDC;
-#else
-    if (!linux_panel_resize(width, height)) return NULL;
-    cairo_identity_matrix(g_ovDC);
-    cairo_scale(g_ovDC, 2.0, 2.0);
-    g_ovTexW = width * 2;
-    g_ovTexH = height * 2;
-    g_fText = (LinuxFont){17 * scale, 0};
-    g_fBold = (LinuxFont){17 * scale, 1};
-    g_fSmall = (LinuxFont){14 * scale, 0};
-    return g_ovDC;
-#endif
 }
 
 // Alpha for the finished surface: `alpha` everywhere, rounded corners of `radius` texture pixels.
@@ -4484,6 +4469,11 @@ static void menu_surface_alpha(int alpha, int radius)
             g_ovBits[((height - pixelY - 1) * width + width - pixelX - 1) * 4 + 3] = (unsigned char)value;
         }
 }
+
+#else
+typedef unsigned COLORREF;
+#define RGB(r, g, b) (((r) << 16) | ((g) << 8) | (b))
+#endif
 
 static void menu_perf_impact(const char *define, const wchar_t **label, COLORREF *bg, COLORREF *fg)
 {
@@ -4524,6 +4514,7 @@ static void menu_perf_impact(const char *define, const wchar_t **label, COLORREF
     }
 }
 
+#ifdef _WIN32
 static void menu_render(int screenWidth, int screenHeight)
 {
     double scale = screenHeight / 1080.0;
@@ -4585,10 +4576,6 @@ static void menu_render(int screenWidth, int screenHeight)
     int badgeLeft = width - (int)(164 * scale), badgeRight = width - (int)(52 * scale);
     menu_round(dc, badgeLeft, (int)(14 * scale), badgeRight, (int)(39 * scale), (int)(20 * scale),
                g_menuMouseMode ? RGB(17, 66, 58) : RGB(22, 31, 46));
-#ifndef _WIN32
-    menu_stroke_round(dc, badgeLeft, (int)(14 * scale), badgeRight, (int)(39 * scale), (int)(20 * scale),
-                      g_menuMouseMode ? RGB(45, 212, 191) : RGB(42, 56, 78), 1.0);
-#endif
     menu_text(dc, g_menuMouseMode ? L"MOUSE ACTIVE" : L"HOLD CTRL", badgeLeft, (int)(14 * scale), badgeRight, (int)(39 * scale),
               g_fSmall, g_menuMouseMode ? RGB(94, 234, 212) : RGB(148, 163, 184), DT_CENTER);
 
@@ -4621,10 +4608,6 @@ static void menu_render(int screenWidth, int screenHeight)
     int searchTop = layout->title + (int)(10 * scale), searchBottom = searchTop + (int)(32 * scale);
     menu_round(dc, contentLeft, searchTop, contentRight, searchBottom, (int)(14 * scale),
                g_menuSearchFocus ? RGB(20, 38, 48) : RGB(18, 26, 38));
-#ifndef _WIN32
-    menu_stroke_round(dc, contentLeft, searchTop, contentRight, searchBottom, (int)(14 * scale),
-                      g_menuSearchFocus ? RGB(45, 212, 191) : RGB(34, 46, 66), 1.0);
-#endif
     wchar_t query[96];
     _snwprintf(query, 96, L"%ls%ls%ls", g_menuPresetNaming ? L"Preset name: " : L"",
               *g_menuSearch ? g_menuSearch : g_menuPresetNaming ? L"Type name and press Enter..." : L"Search any setting...",
@@ -4672,10 +4655,6 @@ static void menu_render(int screenWidth, int screenHeight)
             int confirming = !strcmp(option->define, "!PROFILE_DELETE") && menu_profile_delete_armed();
             menu_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
                        confirming ? RGB(127, 29, 29) : hovered ? RGB(30, 58, 72) : RGB(22, 38, 52));
-#ifndef _WIN32
-            menu_stroke_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
-                              confirming ? RGB(248, 113, 113) : RGB(56, 189, 248), 1.0);
-#endif
             menu_text(dc, actionLabel, contentLeft + pad, top,
                       contentRight - pad, top + layout->row, g_fSmall, confirming ? RGB(254, 202, 202) : RGB(186, 230, 253), DT_CENTER);
             continue;
@@ -4689,11 +4668,6 @@ static void menu_render(int screenWidth, int screenHeight)
             int chosen = (int)option->value == g_menuProfileChoice;
             menu_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
                        chosen ? RGB(19, 54, 52) : hovered ? RGB(24, 35, 50) : active ? RGB(21, 32, 46) : RGB(16, 23, 34));
-#ifndef _WIN32
-            if (chosen || active || hovered)
-                menu_stroke_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
-                                  chosen ? RGB(45, 212, 191) : RGB(51, 65, 85), 1.0);
-#endif
             int indicator = (int)(10 * scale);
             int indicatorLeft = contentLeft + pad, indicatorTop = top + (layout->row - indicator) / 2;
             menu_round(dc, indicatorLeft, indicatorTop, indicatorLeft + indicator, indicatorTop + indicator, indicator,
@@ -4711,11 +4685,6 @@ static void menu_render(int screenWidth, int screenHeight)
         int modified = option->present && MENU_SELECTABLE(option) && option->kind != MO_ACTION && fabs(option->value - option->def) > 1e-9;
         menu_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
                    active ? RGB(22, 36, 52) : hovered ? RGB(20, 30, 44) : RGB(16, 22, 33));
-#ifndef _WIN32
-        if (active || hovered)
-            menu_stroke_round(dc, contentLeft, top + 2, contentRight, top + layout->row - 3, (int)(10 * scale),
-                              active ? RGB(45, 212, 191) : RGB(51, 65, 85), 1.0);
-#endif
         if (active) menu_round(dc, contentLeft + (int)(3 * scale), top + (int)(10 * scale), contentLeft + (int)(6 * scale),
                                top + layout->row - (int)(11 * scale), (int)(4 * scale), RGB(45, 212, 191));
         int labelRight = contentRight - pad;
@@ -4795,9 +4764,6 @@ static void menu_render(int screenWidth, int screenHeight)
         int cardLeft = pad, cardRight = width - pad;
         int cardTop = footerTop + (int)(8 * scale), cardBottom = layout->footerButtonTop - (int)(8 * scale);
         menu_round(dc, cardLeft, cardTop, cardRight, cardBottom, (int)(10 * scale), RGB(19, 27, 40));
-#ifndef _WIN32
-        menu_stroke_round(dc, cardLeft, cardTop, cardRight, cardBottom, (int)(10 * scale), RGB(34, 48, 68), 1.0);
-#endif
         const wchar_t *impactLabel = L"";
         COLORREF impactBg = RGB(24, 34, 48), impactFg = RGB(148, 163, 184);
         menu_perf_impact(option->define, &impactLabel, &impactBg, &impactFg);
@@ -4815,15 +4781,10 @@ static void menu_render(int screenWidth, int screenHeight)
         if (option->help[0]) _snwprintf(help, 320, L"%ls", option->help);
         else _snwprintf(help, 320, L"Controls %ls (%hs).", option->label, option->define);
         help[319] = 0;
-#ifdef _WIN32
         RECT helpRect = {cardLeft + pad, cardTop + (int)(28 * scale), cardRight - pad, cardBottom - (int)(4 * scale)};
         SelectObject(dc, g_fSmall);
         SetTextColor(dc, RGB(168, 184, 204));
         DrawTextW(dc, help, -1, &helpRect, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
-#else
-        menu_text_wrap(dc, help, cardLeft + pad, cardTop + (int)(28 * scale), cardRight - pad,
-                       cardBottom - (int)(4 * scale), g_fSmall, RGB(176, 192, 212), (int)(18 * scale));
-#endif
     }
 
     wchar_t defaultText[128];
@@ -4843,21 +4804,16 @@ static void menu_render(int screenWidth, int screenHeight)
     menu_text(dc, defaultText, pad, layout->footerButtonTop, btnLeft - pad, layout->footerButtonBottom,
               g_fSmall, RGB(148, 163, 184), DT_LEFT);
     menu_round(dc, btnLeft, layout->footerButtonTop, btnRight, layout->footerButtonBottom, (int)(10 * scale), RGB(26, 40, 56));
-#ifndef _WIN32
-    menu_stroke_round(dc, btnLeft, layout->footerButtonTop, btnRight, layout->footerButtonBottom, (int)(10 * scale), RGB(51, 65, 85), 1.0);
-#endif
     menu_text(dc, g_moSel >= 0 && g_mo[g_moSel].kind == MO_PROFILE ? L"Apply profile"
               : g_moSel >= 0 && g_mo[g_moSel].kind == MO_ACTION ? L"Run action" : L"Reset selected",
               btnLeft, layout->footerButtonTop, btnRight, layout->footerButtonBottom,
               g_fSmall, RGB(203, 213, 225), DT_CENTER);
-#ifndef _WIN32
-    menu_stroke_round(dc, 0, 0, width, height, (int)(20 * scale), RGB(36, 49, 68), 1.5);
-    cairo_surface_flush(g_ovBmp);
-#else
     GdiFlush();
-#endif
     menu_surface_alpha(244, (int)(20 * scale));
 }
+#else
+#include "linux_ui.h"
+#endif
 
 // ---- Overlay draw (GL) ----
 
@@ -4926,7 +4882,7 @@ typedef void (APIENTRY *OV_BlendEquationSeparate)(GLenum, GLenum);
 static struct {
     int state;   // 0 = not tried, 1 = ready, -1 = failed
     GLuint prog, vao, tex;
-    GLint locRect, locTex;
+    GLint locRect, locTex, locTint;
     OV_GetIntegerv GetIntegerv;
     OV_GetBooleanv GetBooleanv;
     OV_IsEnabled IsEnabled;
@@ -4989,9 +4945,10 @@ static int ov_init(void)
     static const char *fs =
         "#version 410 core\n"
         "uniform sampler2D uTex;\n"
+        "uniform vec4 uTint;\n"
         "in vec2 vUV;\n"
         "out vec4 outColor;\n"
-        "void main() { outColor = texture(uTex, vUV); }\n";
+        "void main() { outColor = texture(uTex, vUV) * uTint; }\n";
     GLuint v = ov.CreateShader(GL_VERTEX_SHADER), f = ov.CreateShader(GL_FRAGMENT_SHADER);
     ov.ShaderSource(v, 1, &vs, NULL);
     ov.ShaderSource(f, 1, &fs, NULL);
@@ -5006,6 +4963,7 @@ static int ov_init(void)
     if (!ok) { logf_("menu: overlay program failed to link"); return 0; }
     ov.locRect = ov.GetUniformLocation(ov.prog, "uRect");
     ov.locTex = ov.GetUniformLocation(ov.prog, "uTex");
+    ov.locTint = ov.GetUniformLocation(ov.prog, "uTint");
     ov.GenVertexArrays(1, &ov.vao);
     ov.GenTextures(1, &ov.tex);
     ov.state = 1;
@@ -5068,11 +5026,21 @@ static void menu_draw(int sw, int sh)
     ov.Viewport(0, 0, sw, sh);
     for (int i = 1; i < 7; i++) ov.Disable(caps[i]);
     ov.Enable(OV_GL_BLEND);
+#ifdef _WIN32
     ov.BlendFuncSeparate(OV_GL_SRC_ALPHA, OV_GL_ONE_MINUS_SRC_ALPHA, 1, OV_GL_ONE_MINUS_SRC_ALPHA);
+#else
+    ov.BlendFuncSeparate(1, OV_GL_ONE_MINUS_SRC_ALPHA, 1, OV_GL_ONE_MINUS_SRC_ALPHA);   // Cairo premultiplies
+#endif
     ov.BlendEquationSeparate(OV_GL_FUNC_ADD, OV_GL_FUNC_ADD);
     ov.ColorMask(1, 1, 1, 1);
     ov.UseProgram(ov.prog);
     int px = g_menuLayout.x, py = g_menuLayout.y;
+#ifdef _WIN32
+    ov.Uniform4f(ov.locTint, 1.0f, 1.0f, 1.0f, 1.0f);
+#else
+    px += (int)g_ovShift;
+    ov.Uniform4f(ov.locTint, g_ovAlpha, g_ovAlpha, g_ovAlpha, g_ovAlpha);
+#endif
     float x0 = -1.0f + 2.0f * px / sw, x1 = -1.0f + 2.0f * (px + g_ovW) / sw;
     float y0 = 1.0f - 2.0f * (py + g_ovH) / sh, y1 = 1.0f - 2.0f * py / sh;
     ov.Uniform4f(ov.locRect, x0, y0, x1, y1);
@@ -5101,6 +5069,7 @@ static void menu_draw(int sw, int sh)
 static int g_ovContent;          // what the overlay surface holds: 0 nothing, 1 menu, 2 performance overlay
 static LONG g_ovPerfVersion = -1;
 
+#ifdef _WIN32
 static COLORREF hud_load_color(double pct)
 {
     if (pct >= 90.0) return RGB(251, 113, 133);
@@ -5203,22 +5172,41 @@ static void hud_render(int screenWidth, int screenHeight)
         perf_text("!PERF_LIMIT", val, 160);
         menu_text(dc, val, pad + labelW, y, width - pad, y + line, g_fSmall, RGB(251, 191, 36), DT_RIGHT);
     }
-#ifdef _WIN32
     GdiFlush();
-#else
-    menu_stroke_round(dc, 0, 0, width, height, (int)(14 * scale), RGB(36, 49, 68), 1.2);
-    cairo_surface_flush(g_ovBmp);
-#endif
     menu_surface_alpha(222, (int)(14 * scale));
     // Corner (AU_PERF_OVERLAY_POS), clear of the game's compass at the top and its hotbar hints at the bottom.
     int margin = (int)(12 * scale);
     g_menuLayout.x = (g_setPerfOverlayPos & 1) ? screenWidth - width - margin : margin;
     g_menuLayout.y = (g_setPerfOverlayPos & 2) ? screenHeight - height - (int)(140 * scale) : (int)(48 * scale);
 }
+#endif
 
 // Per presented frame, with the GL context current: draws the menu or the performance overlay.
 static void overlay_frame(int sw, int sh)
 {
+#ifndef _WIN32
+    // The menu slides in and fades out, and turns faint while Ctrl hands the controls back to the game.
+    static float opened, faint;
+    static double last;
+    double time = now_sec();
+    float follow = 1.0f - expf(-18.0f * (float)fmin(time - last, 0.05));
+    last = time;
+    opened += ((g_menuOpen ? 1.0f : 0.0f) - opened) * follow;
+    faint += ((g_menuPeek ? 1.0f : 0.0f) - faint) * follow;
+    if (g_ovContent == 1 && !g_menuOpen && opened < 0.02f) g_ovContent = 0;
+    if (g_ovContent != 1 && !g_menuOpen) opened = 0.0f;
+    g_ovAlpha = g_menuOpen || g_ovContent == 1 ? opened * (1.0f - 0.72f * faint) : 1.0f;
+    g_ovShift = g_menuOpen || g_ovContent == 1 ? (opened - 1.0f) * 36.0f : 0.0f;
+    if (!g_menuOpen && g_ovContent == 1) {
+        if (g_ovBits) menu_draw(sw, sh);
+        return;
+    }
+    // Status messages expire, and with them the confirmation of a reset or a deletion.
+    static wchar_t shown[96];
+    static double shownUntil;
+    if (wcscmp(shown, g_menuStatus)) { wcscpy(shown, g_menuStatus); shownUntil = time + 5.0; g_menuDirty = 1; }
+    else if (*shown && time > shownUntil) { shown[0] = g_menuStatus[0] = 0; g_menuDirty = 1; }
+#endif
     if (g_menuOpen) {
         if (*g_menuSearch || (g_menuTab < g_menuTabCount && !wcscmp(g_menuTabs[g_menuTab].label, L"Performance Overlay"))) {
             perf_want();
