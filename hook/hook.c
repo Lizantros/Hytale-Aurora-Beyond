@@ -357,7 +357,9 @@ static void expand(Str *out, const char *text, int depth)
                         str_cstr(out, "\n#undef AU_DLSS\n#define AU_DLSS 0\n#undef AU_DLSS_RR\n#define AU_DLSS_RR 0\n");
 #elif !defined(_WIN32)
                     if (!strcmp(name, "AU_Settings.glsl")) {
+#if !AU_HAS_FRAMEGEN
                         str_cstr(out, "\n#undef AU_DLSS_FRAMEGEN\n#define AU_DLSS_FRAMEGEN 0\n");
+#endif
                         if (g_dlssState < 0)
                             str_cstr(out, "\n#undef AU_DLSS\n#define AU_DLSS 0\n");
                     }
