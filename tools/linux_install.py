@@ -96,7 +96,7 @@ def main():
     parser.add_argument("--client-dir", type=Path, help="Folder containing the native HytaleClient")
     parser.add_argument("--backend", choices=("native", "flatpak"), help="Override launcher detection")
     parser.add_argument("--launcher", type=Path, help="Native hytale-launcher executable")
-    parser.add_argument("--horizons", action="store_true", help="Enable Linux terrain LOD and distance shading. New caches are session-only.")
+    parser.add_argument("--horizons", action="store_true", help="Enable Linux terrain LOD and distance shading. Each world gets a cache of its own.")
     parser.add_argument("--optimized", action="store_true", help="Enable sparse lights and adaptive sampling while keeping the existing profile")
     parser.add_argument("--build", action="store_true", help="Rebuild even if a library is already present")
     parser.add_argument("--uninstall", action="store_true", help="Restore the original SDL3 library and keep shader settings")

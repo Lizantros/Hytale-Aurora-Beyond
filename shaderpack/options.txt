@@ -10,7 +10,7 @@ AU_MENU_KEY | Menu hotkey | key | 36 | Click or press Right, release held keys, 
 AU_FAST_LIGHTS | Sparse light lists | bool | 0 | Experimental. Assigns each colored light only to nearby cells to reduce per-pixel light work.
 AU_FAST_SAMPLING | Adaptive sampling | bool | 0 | Experimental. Reduces shadow, shaft, GTAO and bounce sampling on flat areas to boost FPS.
 AU_DISTANCE_SHADING | Distance shading | bool | 0 | Reduce distant shadow, ambient occlusion, shaft and reflection samples. Keeps nearby detail.
-AU_HORIZONS | Horizons cache | enum 0:Off 1:Session 2:World_A 3:World_B 4:World_C 5:World_D | 0 | Experimental Linux surface LOD. Assign each world its own slot before exploring. Turn off before changing worlds. Session uses memory only.
+AU_HORIZONS | Horizons cache | enum 0:Off 1:Session 2:Automatic | 0 | Shows the terrain you have already seen beyond the view distance. Automatic keeps it on disk, apart for each world, server and dimension. Session forgets it when you leave a world.
 AU_HORIZON_NEAR | Native terrain radius | range 64 512 32 | 384 | Only used when the game does not report its view distance, which Horizons follows by itself. This does not change the game view distance.
 AU_HORIZON_FAR | Horizon distance | enum 1024:1024 2048:2048 4096:4096 | 2048 | Maximum distance in blocks for previously observed terrain. Coverage ends at the cache boundary.
 AU_PRESET | Profile family | internal | 2

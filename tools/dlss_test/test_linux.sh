@@ -19,7 +19,7 @@ if [[ -f "$sdk/include/nvsdk_ngx_defs_dlssg.h" ]]; then
     cp "$root/shaderpack/presets/"{default,old-default}.glsl "$stage/pack/presets/"
     terrain=()
     if printf '#include <GL/glcorearb.h>\n' | "${CC:-cc}" -E -x c - >/dev/null 2>&1; then
-        terrain=(-DAU_HAS_HORIZONS=1 "$root/hook/horizons.c" "$root/hook/horizon_world.c" "$root/hook/horizon_voxels.c")
+        terrain=(-DAU_HAS_HORIZONS=1 "$root/hook/horizons.c" "$root/hook/horizon_world.c" "$root/hook/horizon_voxels.c" "$root/hook/horizon_place.c")
     fi
     "${CC:-cc}" "${flags[@]}" "${terrain[@]}" -DAU_HAS_FRAMEGEN=1 $(pkg-config --cflags cairo) \
         "$root/tools/dlss_test/linux_scale_test.c" "$root/hook/aud_dlss.c" "$root/hook/aud_framegen_linux.c" \

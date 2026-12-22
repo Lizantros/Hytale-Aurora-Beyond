@@ -6,7 +6,7 @@
 #include <unistd.h>
 #include "../../hook/horizons.c"
 
-enum { W = 161, H = 97, TILES = 40, MESHES = 3 };
+enum { W = 161, H = 97, TILES = 40, MESHES = 4 };
 static PFNGLCLEARTEXIMAGEPROC clear;
 static PFNGLGETERRORPROC error;
 static PFNGLGETTEXTUREIMAGEPROC readTexture;
@@ -81,6 +81,31 @@ static void ground(int mesh, int y, int rows)
     free(index);
 }
 
+// A chunk of steps along x and z, different for each `kind`.
+static void hills(int kind)
+{
+    ground(3, 0, 32);
+    HvVertex *v = calloc(1024 * 4, sizeof *v);
+    PFNGLGETNAMEDBUFFERSUBDATAPROC get = (void *)eglGetProcAddress("glGetNamedBufferSubData");
+    get(vertices[3], 0, 1024 * 4 * (int)sizeof *v, v);
+    for (int i = 0; i < 1024; i++)
+        for (int k = 0; k < 4; k++)
+            v[i * 4 + k].position[1] = (int16_t)((4 + (i % 32 * kind + i / 32 * (kind + 2)) % 23) * 512);
+    PFNGLNAMEDBUFFERDATAPROC data = (void *)eglGetProcAddress("glNamedBufferData");
+    GLuint fresh;
+    glCreateBuffers(1, &fresh);
+    data(fresh, 1024 * 4 * (int)sizeof *v, v, GL_STATIC_DRAW);
+    glBindVertexArray(array[3]);
+    glBindBuffer(GL_ARRAY_BUFFER, fresh);
+    static const GLenum types[3] = {GL_SHORT, GL_UNSIGNED_SHORT, GL_UNSIGNED_INT};
+    static const char *names[3] = {"vertPositionAndDoubleSidedAndBlockId", "vertTexCoords", "vertDataPacked"};
+    for (int i = 0; i < 3; i++)
+        attribute((GLuint)glGetAttribLocation(fixture, names[i]), 4, types[i], sizeof *v, (void *)(size_t)(i * 8));
+    glDeleteBuffers(1, &vertices[3]);
+    vertices[3] = fresh;
+    free(v);
+}
+
 // The draw of one chunk by the game, without the first `skip` indices.
 static void chunk(int mesh, int x, int y, int z, int skip)
 {
@@ -144,6 +169,8 @@ int main(int argc, char **argv)
     attribute = (void *)eglGetProcAddress("glVertexAttribIPointer");
     hz_setup(eglGetProcAddress, load, report, argv[1]);
     assert(hz.available == 1);
+    HpPlace here = {.known = 1, .ready = 1, .visit = 1, .name = "solo-one"};
+    hz_place(&here);
     hz_select(2);
 
     fixture = glCreateProgram();
@@ -265,10 +292,16 @@ int main(int argc, char **argv)
         assert(hz_reach()[i] > 480 && hz_reach()[i] < 1000);
 
     // Files: another slot is empty, this one comes back, also after a long journey.
-    hz_select(3);
+    here.ready = 0;
+    hz_place(&here);
+    chunk(0, 0, 1, 0, 0);
+    assert(!render()); // between two worlds
+    here = (HpPlace){.known = 1, .ready = 1, .visit = 2, .name = "solo-two"};
+    hz_place(&here);
     settle();
     assert(count_pixels() == 0);
-    hz_select(2);
+    here = (HpPlace){.known = 1, .ready = 1, .visit = 3, .name = "solo-one"};
+    hz_place(&here);
     settle();
     int back = count_pixels();
     printf("%d pixels after loading\n", back);
@@ -356,6 +389,32 @@ int main(int argc, char **argv)
     hz_select(1);
     settle();
     assert(count_pixels() == 0 && !error());
+    // Dimensions without a name: a known one is recognised by its terrain, another is not.
+    hz_select(2);
+    static const struct { int hills, folder; } visits[] = {{3, 1}, {4, 2}, {3, 1}, {4, 2}, {5, 3}};
+    for (int v = 0; v < 5; v++) {
+        here = (HpPlace){.known = 1, .ready = 1, .vague = 1, .visit = 10 + (unsigned)v, .name = "server-test"};
+        hills(visits[v].hills);
+        hz_place(&here);
+        for (int i = 0; i < 400; i++) {
+            for (int x = 0; x < 8; x++)
+                chunk(3, x, 1, -9, 0);
+            render();
+            usleep(2000);
+        }
+        settle();
+        assert(count_pixels() > 0);
+        char path[4300];
+        int folders = 0;
+        for (int i = 1; i < 9; i++) {
+            snprintf(path, sizeof path, "%s/../horizons/server-test.%d", argv[1], i);
+            folders += !access(path, F_OK);
+        }
+        const char *used = strrchr(hw_path(), '.');
+        printf("visit %d of dimension %d: folder %s of %d\n", v + 1, visits[v].folder, used + 1, folders);
+        assert(atoi(used + 1) == visits[v].folder && folders == (v < 1 ? 1 : v < 4 ? 2 : 3));
+    }
+
     hz_select(0);
-    puts("PASS: recording, native chunks, view from above, GL state, occlusion, reach, files, edits, compare view, slots");
+    puts("PASS: recording, native chunks, view from above, GL state, occlusion, reach, files, edits, compare view, worlds");
 }

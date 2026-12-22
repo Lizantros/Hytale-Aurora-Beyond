@@ -41,11 +41,11 @@ class LinuxInstallTests(unittest.TestCase):
                     self.assertRegex(merged, rf"(?m)^#define AU_{name} {value}\b")
                 self.assertEqual(linux_hook.merge_settings(defaults, merged, True), merged)
 
-    def test_horizons_upgrade_is_opt_in_and_preserves_explicit_slots(self):
+    def test_horizons_upgrade_is_opt_in_and_keeps_the_mode(self):
         defaults = (Path(__file__).resolve().parents[2] / "shaderpack/include/AU_Settings.glsl").read_text()
         old = "#define AU_DLSS_FRAMEGEN 2\n#define AU_DLSS 1\n"
         self.assertIn("#define AU_HORIZONS 0", linux_hook.merge_settings(defaults, old, True))
-        for previous, expected in (("", 1), ("#define AU_HORIZONS 4\n", 4)):
+        for previous, expected in (("", 2), ("#define AU_HORIZONS 1\n", 1), ("#define AU_HORIZONS 4\n", 2)):
             merged = linux_hook.merge_settings(defaults, old + previous, True, optimized=True, horizons=True)
             for name, value in (("HORIZONS", expected), ("DISTANCE_SHADING", 1), ("DLSS_FRAMEGEN", 2),
                                 ("DLSS", 1), ("FAST_LIGHTS", 1), ("FAST_SAMPLING", 1)):

@@ -10,14 +10,21 @@ Close Hytale. From this repository, with the NVIDIA driver active and OpenGL dev
 AU_DLSS=1 ./install.sh --optimized --horizons
 ```
 
-This requires a successful DLSS probe, keeps the existing Frame Generation multiplier and Super Resolution setting, and enables sparse lights, adaptive sampling, distance shading and a session cache. An existing persistent slot is preserved. For a non-NVIDIA installation, omit the environment assignment. The Linux build needs GL/glcorearb.h for Horizons. The renderer checks for OpenGL 4.5 or the equivalent features exposed as extensions on Hytale's 4.1 context.
+This requires a successful DLSS probe, keeps the existing Frame Generation multiplier and Super Resolution setting, and enables sparse lights, adaptive sampling, distance shading and a cache for each world. For a non-NVIDIA installation, omit the environment assignment. The Linux build needs GL/glcorearb.h for Horizons. The renderer checks for OpenGL 4.5 or the equivalent features exposed as extensions on Hytale's 4.1 context.
 
 1. Open **Home → General**. Horizons follows the view distance set in Hytale's own menu, which **Native terrain radius** only replaces if the game does not report it. **Horizon distance** starts at 2,048. The other choices are 1,024 and 4,096.
 2. In an outdoor area, look across a hillside, move away until it leaves the native view radius, then turn back. A fresh cache starts empty. Travel and face the land you want to retain.
-3. Check the active shaderpack's hook.log for `horizons: GPU terrain pipeline ready` and a slot origin. Missing extensions and shader link failures are logged. If a driver rejects a shader or the horizon looks wrong, set **Horizons cache** to **Off**. To disable it outside the game, set AU_HORIZONS to 0 in the installed include/AU_Settings.glsl.
+3. Check the active shaderpack's hook.log for `horizons: GPU terrain pipeline ready` and a line with the world's folder. Missing extensions and shader link failures are logged. If a driver rejects a shader or the horizon looks wrong, set **Horizons cache** to **Off**. To disable it outside the game, set AU_HORIZONS to 0 in the installed include/AU_Settings.glsl.
 4. To assess throughput, first keep native distance unchanged and compare the feature off and on. Then try 192 in Hytale. The second comparison trades native detail and simulation range for a cheaper foreground. Measure rendered FPS with frame generation disabled. See [the benchmark procedure](rendering-benchmarks.md).
 
-**World isolation is manual.** Use Off before changing world, server or dimension, including in the same game process. Select a fresh Session or the matching World A–D slot only after entering the intended world. The hook has no reliable world identifier. Reusing a slot can mix terrain from different worlds. Session data is discarded on switching away or exiting. World A–D store region files in the folders horizons-2 through horizons-5 in Client/.aurora, next to the shaderpack. The session slot uses horizons-1 and is emptied when it starts. To reset a slot, close the game and remove only its folder. Changes are saved after about 20 seconds, so the most recent observations can be lost on exit. The files of earlier versions (horizons-N.bin, and r.X.Z.bin in the slot folders) are not read and can be deleted: visit the places again to record them.
+**Each world has its own cache.** With **Horizons cache** on **Automatic**, terrain is kept in one folder for each world under Client/.aurora/horizons. The hook reads where you are from the log that Hytale writes while it runs, and neither records nor draws anything between two worlds.
+
+- Single player: the folder follows the save, the dimension and the identifier in the world's settings. A world deleted and made again under the same name starts empty.
+- Servers: the folder follows the address. Servers do not tell the client which dimension it is in, so each arrival begins a new folder and compares the shape of its chunks with the folders already kept for that address. A few hilly chunks seen before are enough to recognise one, usually at once. If you arrive in a part you have never seen, the terrain is kept apart from the rest of that dimension.
+- Instances made anew for each visit are recognised the same way.
+- A friend's world, or a server that sends you to a changing address, looks like a new server each time.
+
+**Session** forgets the terrain when you leave a world. It is also what happens if the log cannot be read. To forget one world, close the game and delete its folder. Changes are saved after about 20 seconds, so the most recent observations can be lost on exit. The former slots (horizons-2 to horizons-5) are no longer read and can be deleted.
 
 ## Checking the cache
 
@@ -54,4 +61,4 @@ python3 tools/linux_test/check_scatter.py
 python3 -m unittest discover -s tools/linux_test
 ```
 
-The headless test draws synthetic chunk meshes laid out like Hytale's. It verifies recording, colors, the border with native chunks also from high up, hidden regions, terrain edits, the files, the Ctrl+F9 view, graphics state and slot isolation. Exit 77 means a suitable EGL context was unavailable. Mesa overrides are for this test only.
+The headless test draws synthetic chunk meshes laid out like Hytale's. It verifies recording, colors, the border with native chunks also from high up, hidden regions, terrain edits, the files, the Ctrl+F9 view, graphics state, separate worlds and the recognition of dimensions. test_horizon_place.py follows logs like Hytale's. Exit 77 means a suitable EGL context was unavailable. Mesa overrides are for this test only.

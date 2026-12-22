@@ -14,6 +14,17 @@
 
 enum { BUCKETS = 1 << 14, REGION = 8, MAGIC = 0x56485541, VERSION = 1, SAVE_SECONDS = 20 };
 
+enum { GUESS_BLOCKS = 32 };
+
+// A block of another folder, read to compare it.
+typedef struct {
+    int used, candidate, x, z, count;
+    struct {
+        int x, y, z;
+        HvNode data;
+    } *node;
+} Guess;
+
 // A file: 8x8 columns of nodes of one level.
 typedef struct {
     int level, x, z, unsaved;
@@ -24,7 +35,7 @@ static struct {
     pthread_mutex_t lock; // the nodes, for whoever does not own them; the queue; the focus
     pthread_cond_t wake;
     pthread_t thread;
-    int running, quit, busy;
+    int running, quit, discard, busy;
     char path[4200];
     void (*log)(const char *, ...);
     HwNode *bucket[BUCKETS], *list[HW_LEVELS];
@@ -35,7 +46,12 @@ static struct {
     HvAtlas atlas, nextAtlas;
     float x, z;
     int nativeRadius, farRadius, base, focused;
+    // Folders of worlds that this one may be.
+    char candidate[HW_CANDIDATES][4200];
+    int candidates, match;
     // Worker only.
+    Guess guess[GUESS_BLOCKS];
+    int guessAt, compared, same[HW_CANDIDATES], different[HW_CANDIDATES];
     Block *blocks;
     int blockCount, blockCapacity;
     HwNode **rebuild[HW_LEVELS];
@@ -187,43 +203,59 @@ static void save_block(Block *b)
     }
 }
 
+// Opens a file and returns how many nodes it holds.
+static FILE *open_block(const char *path, uint32_t *count)
+{
+    FILE *f = fopen(path, "rb");
+    uint32_t head[4];
+    if (f && fread(head, sizeof head, 1, f) == 1 && head[0] == MAGIC && head[1] == VERSION && head[2] == sizeof(Record)) {
+        *count = head[3];
+        return f;
+    }
+    if (f)
+        fclose(f);
+    return NULL;
+}
+
+static int read_node(FILE *f, int blockX, int blockZ, Record *r, HvNode *data)
+{
+    memset(data, 0, sizeof *data);
+    if (fread(r, sizeof *r, 1, f) != 1 || r->x >> 3 != blockX || r->z >> 3 != blockZ)
+        return 0;
+    for (int k = 0; k < HV_KINDS; k++) {
+        if (r->count[k] < 0 || r->count[k] > HV_SIDE * HV_SIDE * HV_SIDE * 2)
+            return 0;
+        data->total += data->count[k] = r->count[k];
+    }
+    data->surfels = malloc((size_t)data->total * sizeof *data->surfels + 1);
+    if (data->surfels && fread(data->surfels, sizeof *data->surfels, (size_t)data->total, f) == (size_t)data->total)
+        return 1;
+    hv_free(data);
+    return 0;
+}
+
 static void read_block(const Block *b)
 {
     char path[4300];
     block_path(path, sizeof path, b->level, b->x, b->z);
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return;
-    uint32_t head[4];
-    if (fread(head, sizeof head, 1, f) == 1 && head[0] == MAGIC && head[1] == VERSION && head[2] == sizeof(Record))
-        for (uint32_t i = 0; i < head[3]; i++) {
-            Record r;
-            if (fread(&r, sizeof r, 1, f) != 1)
-                break;
-            HvNode data = {0};
-            int ok = r.x >> 3 == b->x && r.z >> 3 == b->z;
-            for (int k = 0; k < HV_KINDS; k++) {
-                ok = ok && r.count[k] >= 0 && r.count[k] <= HV_SIDE * HV_SIDE * HV_SIDE * 2;
-                if (ok)
-                    data.total += data.count[k] = r.count[k];
-            }
-            if (!ok || !(data.surfels = malloc((size_t)data.total * sizeof *data.surfels + 1)))
-                break;
-            if (fread(data.surfels, sizeof *data.surfels, (size_t)data.total, f) != (size_t)data.total) {
-                free(data.surfels);
-                break;
-            }
-            pthread_mutex_lock(&hw.lock);
-            HwNode *n = find(b->level, r.x, r.y, r.z) ? NULL : insert(b->level, r.x, r.y, r.z);
-            if (n) {
-                n->data = data;
-                n->childMask = (uint8_t)r.childMask;
-                memcpy(n->columns, r.columns, sizeof n->columns);
-            } else
-                free(data.surfels);
-            pthread_mutex_unlock(&hw.lock);
+    uint32_t count = 0;
+    FILE *f = open_block(path, &count);
+    Record r;
+    HvNode data;
+    for (uint32_t i = 0; f && i < count && read_node(f, b->x, b->z, &r, &data); i++) {
+        pthread_mutex_lock(&hw.lock);
+        HwNode *n = find(b->level, r.x, r.y, r.z) ? NULL : insert(b->level, r.x, r.y, r.z);
+        if (n) {
+            n->data = data;
+            n->childMask = (uint8_t)r.childMask;
+            memcpy(n->columns, r.columns, sizeof n->columns);
         }
-    fclose(f);
+        pthread_mutex_unlock(&hw.lock);
+        if (!n)
+            hv_free(&data);
+    }
+    if (f)
+        fclose(f);
 }
 
 // The block that holds a column of nodes, read from its file the first time.
@@ -239,6 +271,112 @@ static Block *block_of(int level, int nodeX, int nodeZ)
     *b = (Block){.level = level, .x = x, .z = z};
     read_block(b);
     return b;
+}
+
+// ---- Recognising a world
+
+// Servers do not name their worlds to the player. The terrain tells which of the known ones this
+// is: the shape of its chunks is compared with those kept at the same place.
+static int is_block_face(const HvSurfel *s) { return hv_kind(s) < HV_LEAF && !(s->place >> 22 & 1); }
+
+static void forget_guesses(void)
+{
+    for (int i = 0; i < GUESS_BLOCKS; i++) {
+        for (int k = 0; k < hw.guess[i].count; k++)
+            hv_free(&hw.guess[i].node[k].data);
+        free(hw.guess[i].node);
+    }
+    memset(hw.guess, 0, sizeof hw.guess);
+    hw.guessAt = 0;
+}
+
+static const HvNode *guess_node(int candidate, int x, int y, int z)
+{
+    Guess *g = NULL;
+    for (int i = 0; i < GUESS_BLOCKS && !g; i++)
+        if (hw.guess[i].used && hw.guess[i].candidate == candidate && hw.guess[i].x == x >> 3 && hw.guess[i].z == z >> 3)
+            g = &hw.guess[i];
+    if (!g) {
+        g = &hw.guess[hw.guessAt++ % GUESS_BLOCKS];
+        for (int k = 0; k < g->count; k++)
+            hv_free(&g->node[k].data);
+        free(g->node);
+        *g = (Guess){.used = 1, .candidate = candidate, .x = x >> 3, .z = z >> 3};
+        char path[4300];
+        snprintf(path, sizeof path, "%s/v0.%d.%d.bin", hw.candidate[candidate], g->x, g->z);
+        uint32_t count = 0;
+        FILE *f = open_block(path, &count);
+        Record r;
+        HvNode data;
+        int capacity = 0;
+        for (uint32_t i = 0; f && i < count && read_node(f, g->x, g->z, &r, &data); i++) {
+            if (!grow(&g->node, g->count, &capacity, sizeof *g->node)) {
+                hv_free(&data);
+                break;
+            }
+            g->node[g->count].x = r.x;
+            g->node[g->count].y = r.y;
+            g->node[g->count].z = r.z;
+            g->node[g->count++].data = data;
+        }
+        if (f)
+            fclose(f);
+    }
+    for (int k = 0; k < g->count; k++)
+        if (g->node[k].x == x && g->node[k].y == y && g->node[k].z == z)
+            return &g->node[k].data;
+    return NULL;
+}
+
+static void compare(const HwJob *job, const HvNode *fresh)
+{
+    static uint8_t set[HV_LEAF << 12];
+    memset(set, 0, sizeof set);
+    int faces = 0, heights = 0;
+    uint32_t rows = 0;
+    for (int i = 0; i < fresh->total; i++) {
+        const HvSurfel *s = &fresh->surfels[i];
+        if (!is_block_face(s))
+            continue;
+        unsigned at = s->place & 0x3ffff;
+        set[at >> 3] |= (uint8_t)(1 << (at & 7));
+        rows |= 1u << hv_y(s);
+        faces++;
+    }
+    for (; rows; rows &= rows - 1)
+        heights++;
+    if (!faces)
+        return;
+    // Flat ground looks the same in many worlds and says little.
+    int weight = faces >= 300 && heights >= 6 ? 16 : 1;
+    for (int c = 0; c < hw.candidates; c++) {
+        const HvNode *old = guess_node(c, job->x, job->y, job->z);
+        int others = 0, common = 0;
+        for (int i = 0; old && i < old->total; i++) {
+            const HvSurfel *s = &old->surfels[i];
+            if (!is_block_face(s))
+                continue;
+            unsigned at = s->place & 0x3ffff;
+            others++;
+            common += set[at >> 3] >> (at & 7) & 1;
+        }
+        if (!others)
+            continue;
+        float alike = (float)common / (float)(faces + others - common);
+        if (alike > 0.8f)
+            hw.same[c] += weight;
+        else if (alike < 0.4f)
+            hw.different[c] += weight;
+        if (hw.same[c] >= 48 && hw.same[c] >= 3 * hw.different[c]) {
+            __atomic_store_n(&hw.match, c, __ATOMIC_RELEASE);
+            hw.candidates = 0;
+            break;
+        }
+    }
+    if (++hw.compared > 2000)
+        hw.candidates = 0; // a new one
+    if (!hw.candidates)
+        forget_guesses();
 }
 
 // ---- Nodes
@@ -298,6 +436,8 @@ static void take(HwJob *job)
     __atomic_fetch_sub(job->pending, 1, __ATOMIC_ACQ_REL);
     if (!ok)
         return;
+    if (hw.candidates && job->kind == HV_MESH_BLOCKS && !n)
+        compare(job, &fresh);
     // Of several transparent meshes only one is the water.
     if (job->kind == HV_MESH_FLUIDS && !fresh.total)
         return;
@@ -463,6 +603,10 @@ static void *work(void *unused)
         }
         hw.busy = 1;
         int quit = hw.quit, focused = hw.focused;
+        if (quit && hw.discard) {
+            pthread_mutex_unlock(&hw.lock);
+            break;
+        }
         if (hw.nextAtlas.texels) {
             free(hw.atlas.texels);
             hw.atlas = hw.nextAtlas;
@@ -511,13 +655,9 @@ int hw_released(HwRange *out, int capacity)
     return n;
 }
 
-void hw_start(const char *directory, int fresh, void (*log)(const char *, ...))
+static void clear_folder(void)
 {
-    hw_stop();
-    snprintf(hw.path, sizeof hw.path, "%s", directory);
-    hw.log = log;
-    mkdir(hw.path, 0755);
-    DIR *d = fresh ? opendir(hw.path) : NULL;
+    DIR *d = opendir(hw.path);
     for (struct dirent *e; d && (e = readdir(d));) {
         int level, x, z, end = 0;
         char path[4600];
@@ -529,19 +669,39 @@ void hw_start(const char *directory, int fresh, void (*log)(const char *, ...))
     }
     if (d)
         closedir(d);
-    hw.quit = hw.focused = 0;
+}
+
+void hw_start(const char *directory, int fresh, char (*candidate)[4200], int candidates, void (*log)(const char *, ...))
+{
+    hw_stop(0);
+    snprintf(hw.path, sizeof hw.path, "%s", directory);
+    hw.log = log;
+    mkdir(hw.path, 0755);
+    if (fresh)
+        clear_folder();
+    hw.quit = hw.focused = hw.discard = hw.compared = 0;
+    memset(hw.same, 0, sizeof hw.same);
+    memset(hw.different, 0, sizeof hw.different);
+    hw.match = -1;
+    hw.candidates = candidates < HW_CANDIDATES ? candidates : HW_CANDIDATES;
+    for (int i = 0; i < hw.candidates; i++)
+        snprintf(hw.candidate[i], sizeof hw.candidate[i], "%s", candidate[i]);
     hw.busy = 1;
     hw.running = pthread_create(&hw.thread, NULL, work, NULL) == 0;
     if (!hw.running)
         log("horizons: cannot start the worker thread");
 }
 
-void hw_stop(void)
+const char *hw_path(void) { return hw.path; }
+int hw_match(void) { return __atomic_load_n(&hw.match, __ATOMIC_ACQUIRE); }
+
+void hw_stop(int discard)
 {
     if (!hw.running)
         return;
     pthread_mutex_lock(&hw.lock);
     hw.quit = 1;
+    hw.discard = discard;
     pthread_cond_signal(&hw.wake);
     pthread_mutex_unlock(&hw.lock);
     pthread_join(hw.thread, NULL);
@@ -553,7 +713,11 @@ void hw_stop(void)
             drop(hw.list[l]);
         hw.rebuildCount[l] = 0;
     }
-    hw.jobCount = hw.blockCount = 0;
+    hw.jobCount = hw.blockCount = hw.candidates = 0;
+    forget_guesses();
+    if (discard)
+        clear_folder();
+    rmdir(hw.path); // only if it is empty
 }
 
 void hw_focus(float x, float z, int nativeRadius, int farRadius, int base)

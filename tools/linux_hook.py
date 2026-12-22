@@ -120,7 +120,9 @@ def merge_settings(defaults, previous, dlss_supported=False, *, optimized=False,
         if horizons and name == "AU_DISTANCE_SHADING":
             value = "1"
         if horizons and name == "AU_HORIZONS" and float(value) == 0:
-            value = "1"  # Session only. Persistent world slots are explicit.
+            value = "2"  # A cache of its own for each world.
+        if name == "AU_HORIZONS" and float(value) > 2:
+            value = "2"  # The former World B to D, chosen by hand.
         if legacy_dlss_zeroed and name.startswith("AU_DLSS_") and float(value) == 0:
             value = match[3]
         # Disable the backend, not its tuning values: they must survive a later

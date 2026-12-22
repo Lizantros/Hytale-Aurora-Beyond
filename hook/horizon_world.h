@@ -3,7 +3,7 @@
 #pragma once
 #include "horizon_voxels.h"
 
-enum { HW_LEVELS = 6, HW_TOP = HW_LEVELS - 1 }; // the coarsest node covers 1,024 blocks
+enum { HW_LEVELS = 6, HW_TOP = HW_LEVELS - 1, HW_CANDIDATES = 8 }; // the coarsest node covers 1,024 blocks
 
 typedef struct HwNode {
     int level, x, y, z; // position in nodes of this level
@@ -28,8 +28,11 @@ typedef struct {
     int at, size;
 } HwRange;
 
-void hw_start(const char *directory, int fresh, void (*log)(const char *, ...));
-void hw_stop(void); // saves everything
+// `candidates` are folders of worlds this may be one of; hw_match tells which, or -1.
+void hw_start(const char *directory, int fresh, char (*candidate)[4200], int candidates, void (*log)(const char *, ...));
+int hw_match(void);
+const char *hw_path(void);
+void hw_stop(int discard); // saves everything, or deletes the folder
 void hw_focus(float x, float z, int nativeRadius, int farRadius, int base);
 void hw_submit(const HwJob *job);
 void hw_atlas(HvAtlas atlas); // takes the texels

@@ -1843,9 +1843,19 @@ static int horizon_mesh_kind(const ProgRec *p)
     return -1;
 }
 
+// Tells Horizons which world this is, before anything of the frame is recorded or drawn.
+static void horizon_follow(void)
+{
+    static int followed = -1;
+    if (followed == g_frame) return;
+    followed = g_frame;
+    hz_place(hp_poll());
+}
+
 // Lets Horizons record the mesh of a terrain draw.
 static void horizon_mesh(ProgRec *p, GLsizei count, const void *indices)
 {
+    horizon_follow();
     if (g_temporalFrame != g_frame) return;
     if (p->modelUniform < 0)
         for (int i = 0; i < p->nuni; i++)
@@ -1875,6 +1885,7 @@ static void terrain_draw(ProgRec *p, GLsizei count, GLsizei instances)
     }
 #if AU_HAS_HORIZONS
     if (!horizonSlot) return;
+    horizon_follow();
     const float *scene = g_temporalFrame == g_frame ? g_temporalScene : NULL;
     if (p->meshKind >= 0) {
         static int ready;
@@ -3245,7 +3256,7 @@ static void settings_load(void)
     char *txt = read_file("include\\AU_Settings.glsl", NULL);
 #if AU_HAS_HORIZONS
     horizonSlot = (int)settings_num(txt,"AU_HORIZONS",0);
-    if (horizonSlot < 0 || horizonSlot > 5) horizonSlot = 0;
+    horizonSlot = horizonSlot < 0 ? 0 : horizonSlot > 2 ? 2 : horizonSlot; // there were more, chosen by hand
     horizonNear = (int)fmin(512,fmax(64,settings_num(txt,"AU_HORIZON_NEAR",384)));
     horizonFar = (int)fmin(4096,fmax(1024,settings_num(txt,"AU_HORIZON_FAR",2048)));
     horizonFrame = -1;

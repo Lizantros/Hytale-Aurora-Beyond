@@ -8,6 +8,7 @@
 #include <string.h>
 #include "horizons.h"
 #include "horizon_world.h"
+#include <sys/stat.h>
 
 __attribute__((used)) static const char marker[] = "AURORA_HORIZONS_V1";
 
@@ -56,6 +57,9 @@ static struct {
     int freeCount, freeCapacity;
     int uploaded, full, comparing, lastMap, mapX, mapZ, started;
     float reachTarget[HZ_SECTORS];
+    HpPlace place;
+    int away; // between two worlds
+    char candidate[HW_CANDIDATES][4200];
     char directory[4096];
     void (*log)(const char *, ...);
     char *(*read)(const char *, size_t *);
@@ -257,6 +261,7 @@ static int reserve(int size)
 }
 
 static void start_slot(void);
+static void restart(const char *known);
 
 void hz_setup(HzProc (*get)(const char *), char *(*read)(const char *, size_t *), void (*log)(const char *, ...),
               const char *directory)
@@ -353,14 +358,26 @@ void hz_setup(HzProc (*get)(const char *), char *(*read)(const char *, size_t *)
     log("horizons: GPU terrain pipeline ready");
 }
 
-void hz_select(int slot)
+void hz_select(int mode)
 {
-    if (slot == hz.slot)
+    if (mode == hz.slot)
         return;
-    hz.slot = slot;
+    hz.slot = mode;
     if (hz.available != 1)
         return;
     start_slot();
+}
+
+void hz_place(const HpPlace *place)
+{
+    // Without the game's log nothing tells the worlds apart, and nothing may be kept.
+    int away = place->known && !place->ready;
+    if (hz.away == away && hz.place.known == place->known && (away || hz.place.visit == place->visit))
+        return;
+    hz.away = away;
+    hz.place = *place;
+    if (hz.available == 1 && hz.slot)
+        start_slot();
 }
 
 // ---- Recording the game's meshes
@@ -567,7 +584,7 @@ static int record(int x, int y, int z, int kind, int count)
 
 void hz_mesh(int frame, int kind, const float *scene, const float *model, unsigned atlas, int count, size_t offset)
 {
-    if (hz.available != 1 || !hz.slot || count < 6)
+    if (hz.available != 1 || !hz.slot || hz.away || count < 6)
         return;
     if (frame != hz.frame) {
         close_stage();
@@ -642,9 +659,45 @@ static int resident(HwNode *n)
     return 1;
 }
 
-static void start_slot(void)
+// The folder of the world the player is in. Where the dimension has no name, several folders share
+// one: a new one is begun, and left for the right one as soon as the terrain is recognised.
+static void open_world(const char *known)
 {
-    hw_stop();
+    static char candidate[HW_CANDIDATES][4200];
+    char root[4200], path[4200];
+    if (hz.slot == 1 || !hz.place.known) {
+        snprintf(path, sizeof path, "%s/../horizons-1", hz.directory);
+        hw_start(path, 1, NULL, 0, hz.log);
+        return;
+    }
+    snprintf(root, sizeof root, "%.3900s/../horizons", hz.directory);
+    mkdir(root, 0755);
+    int count = 0;
+    if (known)
+        snprintf(path, sizeof path, "%s", known);
+    else if (!hz.place.vague)
+        snprintf(path, sizeof path, "%.3990s/%s", root, hz.place.name);
+    else
+        for (int i = 1;; i++) {
+            snprintf(path, sizeof path, "%.3990s/%s.%d", root, hz.place.name, i);
+            struct stat info;
+            if (stat(path, &info))
+                break;
+            // The latest ones, when there are too many.
+            memcpy(candidate[count % HW_CANDIDATES], path, sizeof path);
+            count++;
+        }
+    hz.log("horizons: %s %s", known ? "recognised" : "world", strrchr(path, '/') + 1);
+    hw_start(path, 0, candidate, count < HW_CANDIDATES ? count : HW_CANDIDATES, hz.log);
+    if (!known)
+        memcpy(hz.candidate, candidate, sizeof candidate);
+}
+
+static void start_slot(void) { restart(NULL); }
+
+static void restart(const char *known)
+{
+    hw_stop(known != NULL);
     HwRange r[64];
     for (int n; (n = hw_released(r, 64));)
         for (int i = 0; i < n; i++)
@@ -663,11 +716,9 @@ static void start_slot(void)
     hz.stageAt = -1;
     hz.lastRender = -1;
     hz.started = 0;
-    if (!hz.slot)
+    if (!hz.slot || hz.away)
         return;
-    char path[4200];
-    snprintf(path, sizeof path, "%s/../horizons-%d", hz.directory, hz.slot);
-    hw_start(path, hz.slot == 1, hz.log);
+    open_world(known);
     hz.started = 1;
 }
 
@@ -966,10 +1017,13 @@ static void draw_view(const float *scene, int depthUnit)
 
 unsigned hz_render(int frame, const float *scene, int depthUnit, int nearRadius, int farRadius)
 {
-    if (!hz.slot || hz.available != 1 || !scene || depthUnit < 0 || depthUnit >= 32)
+    if (!hz.slot || hz.away || hz.available != 1 || !scene || depthUnit < 0 || depthUnit >= 32)
         return 0;
     if (!hz.started)
         start_slot();
+    int match = hw_match();
+    if (match >= 0)
+        restart(hz.candidate[match]);
     GLint vp[4], texture = 0, tw = 0, th = 0;
     glGetIntegerv(GL_VIEWPORT, vp);
     int w = vp[2], h = vp[3];

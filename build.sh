@@ -38,7 +38,7 @@ read -r -a cairo_libs <<< "$(pkg-config --libs cairo)"
 common=(-std=gnu11 -O2 -fno-math-errno -fPIC -shared -Wl,-z,defs -Wl,-Bsymbolic-functions
     -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-missing-field-initializers)
 if printf '#include <GL/glcorearb.h>\n' | "${CC:-cc}" -E -x c - >/dev/null 2>&1; then
-    common+=(-DAU_HAS_HORIZONS=1 "$root/hook/horizons.c" "$root/hook/horizon_world.c" "$root/hook/horizon_voxels.c")
+    common+=(-DAU_HAS_HORIZONS=1 "$root/hook/horizons.c" "$root/hook/horizon_world.c" "$root/hook/horizon_voxels.c" "$root/hook/horizon_place.c")
     echo 'Building optional OpenGL 4.5 Horizons terrain support.'
 else
     echo 'Horizons disabled (install OpenGL development headers to enable).'
